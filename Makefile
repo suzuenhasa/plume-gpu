@@ -4,11 +4,15 @@ S3_FLAGS  := $(shell if [ \( -f "$(CONDA)/include/curl/curl.h" -o -f "/usr/inclu
 NVFLAGS   = -O3 -arch=sm_75 -std=c++17 -I$(CONDA)/include -L$(CONDA)/lib -Xlinker -rpath,$(CONDA)/lib
 LIBS      = -lhdf5 -lpthread $(S3_FLAGS)
 
-all: bin/emit-imap-doas-gpu bin/s2-mbmp-gpu
+all: bin/emit-imap-doas-gpu bin/emit-v3-gpu bin/s2-mbmp-gpu
 
 bin/emit-imap-doas-gpu: cuda/emit_imap_doas_gpu.cu cuda/df64.cuh cuda/s5p_s3_vfd.hpp
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) cuda/emit_imap_doas_gpu.cu -o $@ $(LIBS)
+
+bin/emit-v3-gpu: cuda/emit_v3_full212_gpu.cu cuda/df64.cuh cuda/s5p_s3_vfd.hpp
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) cuda/emit_v3_full212_gpu.cu -o $@ $(LIBS)
 
 bin/s2-mbmp-gpu: cuda/s2_mbmp_gpu.cu cuda/df64.cuh
 	@mkdir -p bin
