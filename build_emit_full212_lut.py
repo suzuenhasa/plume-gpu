@@ -96,9 +96,9 @@ def main():
     ensure_hitran_ch4_165("data/hitran/ch4_1500_1800.par")
 
     c_ch4 = np.array([
-        -2000, -1000, -500, -250, 0, 100, 250, 500, 750, 1000, 1500, 2000,
-        2500, 3000, 4000, 5000, 6500, 8000, 10000, 12500, 15000, 18000,
-        22000, 26000, 30000, 35000, 40000, 45000, 50000, 60000, 75000, 90000
+        -4000, -2000, -1000, -500, 0, 250, 500, 1000, 1500, 2000, 3000, 4000,
+        6000, 8000, 10000, 12500, 16000, 20000, 25000, 32000, 40000, 50000,
+        64000, 80000, 95000, 110000, 125000, 140000, 160000, 185000, 210000, 240000
     ], dtype=np.float32)
     N_G = len(c_ch4)
 
@@ -121,10 +121,18 @@ def main():
 
     tau_ch4 = (tau_c4_23 + tau_c4_16).astype(np.float32)
 
-    # Effective linear CH4 unit absorption coefficient k_ch4 [(ppm*m)^-1] at 1000 ppm*m
-    ig0 = int(np.argmin(np.abs(c_ch4 - 0.0)))
-    ig1 = int(np.argmin(np.abs(c_ch4 - 1000.0)))
-    k_ch4_lin = ((tau_ch4[ig1] - tau_ch4[ig0]) / 1000.0).astype(np.float32)
+    # Exact NASA JPL emit-ghg/target_generation.py linear least-squares target spectrum!
+    # NASA fits lstsq slope of log(rad) = -tau across c_vert = [0, 1000, 2000, 4000, 8000, 16000, 32000, 64000]
+    # at 2-way airmass (AMF_ref = 2.1 -> c_slant = 2.1 * c_vert), then k_slant = slope_vert / AMF_ref!
+    amf_ref = 2.1
+    c_vert_nasa = np.array([0.0, 1000, 2000, 4000, 8000, 16000, 32000, 64000], dtype=np.float64)
+    c_slant_nasa = c_vert_nasa * amf_ref
+    tau_nasa_pts = np.zeros((len(c_slant_nasa), M_FULL), dtype=np.float64)
+    for b in range(M_FULL):
+        tau_nasa_pts[:, b] = np.interp(c_slant_nasa, c_ch4.astype(np.float64), tau_ch4[:, b].astype(np.float64))
+    A_lsq = np.stack((np.ones_like(c_slant_nasa), c_slant_nasa)).T
+    slope_lsq, _, _, _ = np.linalg.lstsq(A_lsq, tau_nasa_pts, rcond=None)
+    k_ch4_lin = np.maximum(0.0, slope_lsq[1, :]).astype(np.float32)
 
     # 3. CO2 1.90-2.11 um (4740-5260 cm^-1) with ambient CO2 (~420 ppm x 8.5 km x 2.2 AMF = 7.8e6 ppm*m)
     nu_c2 = np.arange(4740.0, 5260.0, 0.02, dtype=np.float64)

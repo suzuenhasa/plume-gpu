@@ -451,7 +451,7 @@ __global__ void k_col212_apply_imap(
     for (int y = tid; y < H; y += blockDim.x) {
         size_t idx = (size_t)x * H + y;
         const float* L = R + (size_t)y * M;
-        float inv_amf = do_nonlin ? (1.0f / fmaxf(1.5f, AMF[y])) : 1.0f;
+        float inv_amf = do_nonlin ? (1.0f / fmaxf(0.8f, AMF[y])) : 1.0f;
 
         // Native 60m SWIR gas flare index (NASA 2389nm > 1.5 OR Planck 2448/2137nm excess!)
         if (flare_out) {
@@ -496,8 +496,8 @@ __global__ void k_col212_apply_imap(
         //   -> 100% NASA v3 212-band gypsum/mineral cancellation + exact non-linear giant-plume recovery!
         if (do_nonlin && ch4_nl_out) {
             float m_obs = c_mf_slant / R_alb;
-            float c_est = fmaxf(-2000.0f, fminf(80000.0f, m_obs));
-            if (fabsf(m_obs) > 350.0f) {
+            float c_est = fmaxf(-3500.0f, fminf(200000.0f, m_obs));
+            if (fabsf(m_obs) > 150.0f) {
                 int nc = s_n_ch4;
                 #pragma unroll 1
                 for (int it = 0; it < 5; ++it) {
@@ -516,8 +516,8 @@ __global__ void k_col212_apply_imap(
                     df_val *= inv_d4;
                     if (df_val < 0.05f || !isfinite(df_val)) break;
                     float step = (m_obs - f_val) / df_val;
-                    step = fmaxf(-10000.0f, fminf(15000.0f, step));
-                    c_est = fmaxf(-2000.0f, fminf(85000.0f, c_est + step));
+                    step = fmaxf(-15000.0f, fminf(25000.0f, step));
+                    c_est = fmaxf(-3500.0f, fminf(220000.0f, c_est + step));
                     if (fabsf(step) < 1.0f) break;
                 }
             }
@@ -637,11 +637,12 @@ int main(int argc, char** argv) {
         H5Sclose(s); H5Dclose(d);
         return e >= 0;
     };
-    std::vector<double> lat_f, lon_f;
-    int H_full = 0, W_full = 0;
+    std::vector<double> lat_f, lon_f, elev_f;
+    int H_full = 0, W_full = 0, He = 0, We = 0;
     if (!rd2d_f64("location/lat", lat_f, H_full, W_full) || !rd2d_f64("location/lon", lon_f, H_full, W_full)) {
         fprintf(stderr, "[ERR] Failed reading location/lat,lon\n"); H5Fclose(fid); return 1;
     }
+    bool has_elev = rd2d_f64("location/elev", elev_f, He, We) && He == H_full && We == W_full;
 
     int y0 = 0, y1 = H_full, x0 = 0, x1 = W_full;
     if (has_bbox) {
@@ -666,7 +667,7 @@ int main(int argc, char** argv) {
     parse_emit_timestamp(rad_url, Y, Mo, Da, hr, mn, sc);
     std::vector<float> h_lat(n_px), h_lon(n_px), h_amf_col(n_px);
     std::vector<uint8_t> h_wc(n_px, 0), h_good_col(n_px, 0);
-    double sza_sum = 0.0;
+    double sza_sum = 0.0, elev_sum = 0.0;
     for (int y = 0; y < H; ++y) {
         for (int x = 0; x < W; ++x) {
             size_t pf = (size_t)(y0 + y) * W_full + (x0 + x);
@@ -677,7 +678,12 @@ int main(int argc, char** argv) {
             float sza = compute_sza_deg(Y, Mo, Da, hr, mn, sc, lat_f[pf], lon_f[pf]);
             sza_sum += sza;
             float mus = std::max(0.20f, cosf(sza * 0.0174532925f));
-            h_amf_col[pc] = 1.0f / mus + 1.003f;
+            float elev_m = (has_elev && std::isfinite(elev_f[pf])) ? (float)elev_f[pf] : 0.0f;
+            elev_m = std::max(-500.0f, std::min(6000.0f, elev_m));
+            elev_sum += elev_m;
+            // Exact barometric + ideal-gas air density relative to sea-level 296K LUT!
+            float rho_rel = expf(-elev_m / 8500.0f) * (296.0f / std::max(240.0f, temp_k));
+            h_amf_col[pc] = (1.0f / mus + 1.003f) * rho_rel;
             float sl = 0.0f;
             if (has_surf) sctx.sample(lat_f[pf], lon_f[pf], h_wc[p], sl);
             // Keep built-up/urban (wc==50) INSIDE Sigma (just like NASA emit-ghg/diffmf.py!) so Sigma^-1 learns
@@ -685,6 +691,8 @@ int main(int argc, char** argv) {
             h_good_col[pc] = (h_wc[p] != 80 && h_wc[p] != 70 && sl <= 28.0f) ? 1u : 0u;
         }
     }
+    printf("[EMIT-V3-GEO] Mean SZA=%.1f deg | Mean Elev=%.0f m | Temp=%.0f K\n",
+           sza_sum / std::max((size_t)1, n_px), elev_sum / std::max((size_t)1, n_px), temp_k);
 
     // Stream 64-row slabs zero-disk and transpose directly into column-major rad_col[W][H][M]!
     std::vector<float> rad_col(n_px * M);
