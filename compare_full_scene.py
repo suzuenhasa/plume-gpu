@@ -19,9 +19,10 @@ def load_plumeout(path):
         hdr = struct.unpack("<8I", f.read(32))
         meta = struct.unpack("<4f", f.read(16))
         H, W = hdr[2], hdr[3]
+        ver = hdr[1]
         N = H * W
-        return {
-            "H": H, "W": W,
+        d = {
+            "H": H, "W": W, "ver": ver,
             "ms_magic": meta[0], "ms_imap": meta[1], "wall_s": meta[2], "bg_mad": meta[3],
             "lat":  np.frombuffer(f.read(4 * N), np.float32).reshape(H, W),
             "lon":  np.frombuffer(f.read(4 * N), np.float32).reshape(H, W),
@@ -32,6 +33,10 @@ def load_plumeout(path):
             "rms":  np.frombuffer(f.read(4 * N), np.float32).reshape(H, W),
             "wc":   np.frombuffer(f.read(N),     np.uint8).reshape(H, W),
         }
+        if ver >= 2:
+            d["c4d1"] = np.frombuffer(f.read(4 * N), np.float32).reshape(H, W)
+            d["c4d2"] = np.frombuffer(f.read(4 * N), np.float32).reshape(H, W)
+        return d
 
 
 def sample_geotiff(tif_path, lat, lon):
@@ -80,8 +85,31 @@ def main():
     r_hi_m = float(np.corrcoef(d["c4m"][hi], nasa_full[hi])[0, 1])
     r_hi_i = float(np.corrcoef(d["c4i"][hi], nasa_full[hi])[0, 1])
     print(f"  All {valid.sum():,} px: NASA bg_MAD={mad_nasa:.1f} | MAG1C bg_MAD={mad_mag:.1f} (r={r_full_m:.4f}) | IMAP-DOAS bg_MAD={mad_imap:.1f} (r={r_full_i:.4f})")
-    print(f"  Full-scene (IMAP - NASA) diff: median={np.median(diff_i):+.1f} ppm*m, MAD={diff_mad:.1f} ppm*m")
-    print(f"  Enhanced pixels (NASA > 400 ppm*m, N={hi.sum():,}): MAG1C r={r_hi_m:.4f} | IMAP-DOAS r={r_hi_i:.4f}")
+    # Build JPL v3-style DiffMF-Gated Non-Linear IMAP-DOAS (suppresses broad gypsum/mineral humps where D1<=0 while keeping true sharp CH4 plumes!)
+    has_diffmf = "c4d1" in d
+    if has_diffmf:
+        # Soft DiffMF consensus: keep full non-linear IMAP-DOAS where D1 confirms sharp CH4 absorption, damp mineral clutter where D1 disagrees!
+        gate = np.clip((d["c4d1"] + 150.0) / np.maximum(d["c4i"], 450.0), 0.0, 1.0)
+        c4_clean = np.where(d["c4i"] > 0.0, d["c4i"] * gate, d["c4i"])
+        # Validate our GPU DiffMF D1 & D2 directly against official NASA EMIT v3 CH4ENHD1 & CH4ENHD2!
+        if os.path.exists("data/fullscene/nasa_ch4enhd1_v3.tif"):
+            nd1, _ = sample_geotiff("data/fullscene/nasa_ch4enhd1_v3.tif", d["lat"], d["lon"])
+            nd2, _ = sample_geotiff("data/fullscene/nasa_ch4enhd2_v3.tif", d["lat"], d["lon"])
+            vd1 = valid & (nd1 > -5000.0)
+            mad_nd1 = float(1.4826 * np.median(np.abs(nd1[vd1] - np.median(nd1[vd1]))))
+            mad_gd1 = float(1.4826 * np.median(np.abs(d["c4d1"][vd1] - np.median(d["c4d1"][vd1]))))
+            mad_nd2 = float(1.4826 * np.median(np.abs(nd2[vd1] - np.median(nd2[vd1]))))
+            mad_gd2 = float(1.4826 * np.median(np.abs(d["c4d2"][vd1] - np.median(d["c4d2"][vd1]))))
+            print(f"  DiffMF D1 vs NASA CH4ENHD1: our MAD={mad_gd1:.1f} vs NASA {mad_nd1:.1f} ppm*m | r_all={np.corrcoef(d['c4d1'][vd1], nd1[vd1])[0,1]:.4f}")
+            print(f"  DiffMF D2 vs NASA CH4ENHD2: our MAD={mad_gd2:.1f} vs NASA {mad_nd2:.1f} ppm*m | r_all={np.corrcoef(d['c4d2'][vd1], nd2[vd1])[0,1]:.4f}")
+            # Check Pecos River gypsum suppression!
+            pecos = valid & (d["lat"] > 31.42) & (d["lat"] < 31.58) & (d["lon"] > -103.55) & (d["lon"] < -103.42)
+            print(f"  Pecos Gypsum Streak p95: raw IMAP={np.percentile(d['c4i'][pecos],95):.1f} -> DiffMF-gated={np.percentile(c4_clean[pecos],95):.1f} vs NASA v3={np.percentile(nasa_full[pecos],95):.1f} ppm*m")
+    else:
+        c4_clean = d["c4i"]
+    diff_clean = c4_clean - nasa_full
+    diff_clean_mad = float(1.4826 * np.median(np.abs(diff_clean[valid] - np.median(diff_clean[valid]))))
+    print(f"  DiffMF-Gated IMAP-DOAS vs NASA v3: med_diff={np.median(diff_clean[valid]):+.1f}, diff_MAD={diff_clean_mad:.1f} ppm*m")
 
     # 2. Check ALL 7 official NASA verified plumes (000331..000338) across the entire 75x75 km swath!
     plm_files = sorted(glob.glob("data/fullscene/nasa_plm_*.tif"))
@@ -150,24 +178,24 @@ def main():
     ax.set_xlabel("Longitude [°E]"); ax.set_ylabel("Latitude [°N]")
     ax.set_xlim(ext_lon); ax.set_ylim(ext_lat); ax.grid(True, alpha=0.3)
 
-    # Panel B: plume-gpu Full-Scene Non-Linear CUDA IMAP-DOAS
+    # Panel B: plume-gpu Full-Scene DiffMF-Gated Non-Linear CUDA IMAP-DOAS
     ax = axes[0, 1]
-    sc1 = ax.scatter(lon_v, lat_v, c=np.clip(d["c4i"][valid][::3], 0, 1500),
+    sc1 = ax.scatter(lon_v, lat_v, c=np.clip(c4_clean[valid][::3], 0, 1500),
                      s=0.65, cmap="inferno", vmin=0, vmax=1400, rasterized=True)
-    fig.colorbar(sc1, ax=ax, pad=0.02, label="plume-gpu IMAP-DOAS ΔXCH₄ [ppm·m]")
+    fig.colorbar(sc1, ax=ax, pad=0.02, label="plume-gpu DiffMF+IMAP-DOAS [ppm·m]")
     for pid, la, lo, n_p, pkn, pki, ri in plm_records:
         ax.plot(lo, la, "o", ms=9.5, mfc="none", mec="#22d3ee", mew=1.4)
         ax.text(lo + 0.02, la + 0.012, pid[-3:], color="#22d3ee", fontsize=7.8, fontweight="bold")
-    ax.set_title(f"B. plume-gpu Non-Linear IMAP-DOAS ({gpu_s:.2f} s GPU, {detected_cnt}/{len(plm_records)} NASA Plumes Found!)", fontweight="bold")
+    ax.set_title(f"B. plume-gpu DiffMF + IMAP-DOAS ({gpu_s:.2f} s GPU, {detected_cnt}/{len(plm_records)} NASA Plumes!)", fontweight="bold")
     ax.set_xlabel("Longitude [°E]"); ax.set_ylabel("Latitude [°N]")
     ax.set_xlim(ext_lon); ax.set_ylim(ext_lat); ax.grid(True, alpha=0.3)
 
-    # Panel C: Pixel-by-Pixel Difference (plume-gpu - NASA CH4ENH v3)
+    # Panel C: Pixel-by-Pixel Difference (plume-gpu DiffMF+IMAP - NASA CH4ENH v3)
     ax = axes[1, 0]
-    sc2 = ax.scatter(lon_v, lat_v, c=np.clip((d["c4i"] - nasa_full)[valid][::3], -800, 800),
+    sc2 = ax.scatter(lon_v, lat_v, c=np.clip(diff_clean[valid][::3], -800, 800),
                      s=0.65, cmap="RdBu_r", vmin=-750, vmax=750, rasterized=True)
-    fig.colorbar(sc2, ax=ax, pad=0.02, label="plume-gpu − NASA CH4ENH v3 [ppm·m]")
-    ax.set_title(f"C. Full-Scene Difference Map (Med={np.median(diff_i):+.0f}, Diff MAD={diff_mad:.0f} ppm·m)", fontweight="bold")
+    fig.colorbar(sc2, ax=ax, pad=0.02, label="plume-gpu DiffMF+IMAP − NASA v3 [ppm·m]")
+    ax.set_title(f"C. Full-Scene Difference Map (Med={np.median(diff_clean[valid]):+.0f}, Diff MAD={diff_clean_mad:.0f} ppm·m)", fontweight="bold")
     ax.set_xlabel("Longitude [°E]"); ax.set_ylabel("Latitude [°N]")
     ax.set_xlim(ext_lon); ax.set_ylim(ext_lat); ax.grid(True, alpha=0.3)
 
