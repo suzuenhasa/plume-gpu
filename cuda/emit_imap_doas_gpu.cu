@@ -47,7 +47,8 @@ static constexpr int MAX_B      = 80;
 static constexpr int MAX_B_CH4  = 52;
 static constexpr int MAX_B_CO2  = 28;
 static constexpr int MAX_K      = 24;   // Max spectral K-means clusters (NASA EMIT v3-style!)
-static constexpr int KF         = 16;   // 15 normalized SWIR mineral bands + 1 log-albedo feature
+static constexpr int N_MIN_B    = 8;    // Full-spectrum VNIR+SWIR1 mineral bands (559,664,865,1201,1491,1610,1677,1752nm)
+static constexpr int KF         = 24;   // 15 SWIR2 bands + 8 VNIR/SWIR1 mineral bands (gypsum 1491/1752nm!) + 1 log-albedo
 static constexpr int N_TILES    = 16;   // Parallel tiles per cluster for batched df64 covariance
 static constexpr int COV4_PAIRS = MAX_B_CH4 * (MAX_B_CH4 + 1) / 2;
 static constexpr int COV2_PAIRS = MAX_B_CO2 * (MAX_B_CO2 + 1) / 2;
@@ -342,7 +343,7 @@ __global__ void k_apply_col_destripe(
 //   distinct clusters so mineral clutter is whitened ONLY against matching geology!
 // ============================================================================
 __device__ __forceinline__ void extract_kmeans_feat(
-    const float* __restrict__ L, int b_c4, int M4, float inv_med_vref, float feat[KF]
+    const float* __restrict__ L, const float* __restrict__ M, int b_c4, int M4, float inv_med_vref, float feat[KF]
 ) {
     float n2 = 1e-12f;
     #pragma unroll
@@ -355,12 +356,26 @@ __device__ __forceinline__ void extract_kmeans_feat(
     float inv_n = rsqrtf(n2);
     #pragma unroll
     for (int i = 0; i < 15; ++i) feat[i] *= inv_n;
+
+    // 8 Full-spectrum VNIR + SWIR1 mineral features (gypsum 1491/1752nm, NDVI 865/664nm, iron-oxide 559/664/1201nm!)
+    float m2 = 1e-12f;
+    #pragma unroll
+    for (int i = 0; i < N_MIN_B; ++i) {
+        float v = M ? fmaxf(0.0f, M[i]) : 0.0f;
+        feat[15 + i] = v;
+        m2 = fmaf(v, v, m2);
+    }
+    float inv_m = (M && m2 > 1e-10f) ? (1.25f * rsqrtf(m2)) : 0.0f;
+    #pragma unroll
+    for (int i = 0; i < N_MIN_B; ++i) feat[15 + i] *= inv_m;
+
     float vr = fmaxf(0.02f, L[b_c4 + 2] * inv_med_vref);
-    feat[15] = 0.35f * logf(vr);
+    feat[23] = 0.35f * logf(vr);
 }
 
 __global__ void k_kmeans_assign_accum(
     const float* __restrict__ rad_cube,   // [N * NB]
+    const float* __restrict__ min_cube,   // [N * N_MIN_B] full-spectrum VNIR+SWIR1 mineral bands
     const uint8_t* __restrict__ surf_wc,  // [N]
     const float* __restrict__ dem_slope,  // [N]
     const float* __restrict__ centroids,  // [K * KF]
@@ -387,11 +402,12 @@ __global__ void k_kmeans_assign_accum(
         int b_c4 = c_lut.b_ch4_start;
         int M4 = NB - b_c4;
         const float* L = rad_cube + (size_t)p * NB;
+        const float* M = min_cube ? (min_cube + (size_t)p * N_MIN_B) : nullptr;
         float v_ref = L[b_c4 + 2];
         int best_c = 0;
         if (isfinite(v_ref) && v_ref > 0.04f) {
             float f[KF];
-            extract_kmeans_feat(L, b_c4, M4, inv_med_vref, f);
+            extract_kmeans_feat(L, M, b_c4, M4, inv_med_vref, f);
             float best_d = 1e30f;
             for (int c = 0; c < K; ++c) {
                 float d = 0.0f;
@@ -1436,23 +1452,44 @@ int main(int argc, char** argv) {
     printf("[EMIT-IO] Scene %dx%d -> ROI [%d..%d, %d..%d] (%dx%d = %d pixels, %d SWIR bands)\n",
            H_full, W_full, y0, y1, x0, x1, H, W, H * W, NB);
 
-    // Read SWIR radiance hyperslab [y0..y1, x0..x1, b_start..b_start+NB] in ONE contiguous HDF5 hyperslab call!
+    // Read SWIR2 retrieval bands (77 bands) + 8 full-spectrum VNIR/SWIR1 mineral bands (gypsum 1491/1752nm, NDVI, iron-oxide!)
+    // in 64-row slabs so peak RAM stays lean AND zero extra network bytes are fetched on full scenes (EMIT is BIP [y,x,285])!
+    static constexpr int MIN_BANDS[N_MIN_B] = { 23, 37, 64, 109, 148, 164, 173, 183 };
     std::vector<float> rad_cube((size_t)H * W * NB);
+    std::vector<float> min_cube((size_t)H * W * N_MIN_B);
     {
         hid_t d = H5Dopen2(fid, "radiance", H5P_DEFAULT);
         hid_t fsp = H5Dget_space(d);
-        hsize_t start[3] = { (hsize_t)y0, (hsize_t)x0, (hsize_t)LUT.b_start };
-        hsize_t count[3] = { (hsize_t)H,  (hsize_t)W,  (hsize_t)NB };
-        H5Sselect_hyperslab(fsp, H5S_SELECT_SET, start, nullptr, count, nullptr);
-        hid_t msp = H5Screate_simple(3, count, nullptr);
-        herr_t e = H5Dread(d, H5T_NATIVE_FLOAT, msp, fsp, H5P_DEFAULT, rad_cube.data());
-        H5Sclose(msp); H5Sclose(fsp); H5Dclose(d);
-        if (e < 0) { fprintf(stderr, "[ERR] Failed reading radiance hyperslab\n"); H5Fclose(fid); return 1; }
+        hsize_t fdims[3] = {0, 0, 0};
+        H5Sget_simple_extent_dims(fsp, fdims, nullptr);
+        int NB_FULL = (int)fdims[2];
+        int slab_rows = 64;
+        std::vector<float> slab((size_t)slab_rows * W * NB_FULL);
+        for (int ry = 0; ry < H; ry += slab_rows) {
+            int rh = std::min(slab_rows, H - ry);
+            hsize_t start[3] = { (hsize_t)(y0 + ry), (hsize_t)x0, 0 };
+            hsize_t count[3] = { (hsize_t)rh,        (hsize_t)W,  (hsize_t)NB_FULL };
+            H5Sselect_hyperslab(fsp, H5S_SELECT_SET, start, nullptr, count, nullptr);
+            hid_t msp = H5Screate_simple(3, count, nullptr);
+            herr_t e = H5Dread(d, H5T_NATIVE_FLOAT, msp, fsp, H5P_DEFAULT, slab.data());
+            H5Sclose(msp);
+            if (e < 0) { fprintf(stderr, "[ERR] Failed reading radiance slab %d\n", ry); H5Sclose(fsp); H5Dclose(d); H5Fclose(fid); return 1; }
+            for (int r = 0; r < rh; ++r) {
+                for (int x = 0; x < W; ++x) {
+                    const float* src = slab.data() + ((size_t)r * W + x) * NB_FULL;
+                    size_t p = (size_t)(ry + r) * W + x;
+                    memcpy(rad_cube.data() + p * NB, src + LUT.b_start, (size_t)NB * sizeof(float));
+                    float* mdst = min_cube.data() + p * N_MIN_B;
+                    for (int m = 0; m < N_MIN_B; ++m) mdst[m] = (MIN_BANDS[m] < NB_FULL) ? src[MIN_BANDS[m]] : 0.0f;
+                }
+            }
+        }
+        H5Sclose(fsp); H5Dclose(d);
     }
     H5Fclose(fid);
     double io_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_io0).count();
-    printf("[EMIT-IO] Streamed %d x %d x %d SWIR cube (%.1f MB) in %.2f s\n",
-           H, W, NB, rad_cube.size() * 4.0 / 1e6, io_s);
+    printf("[EMIT-IO] Streamed %d x %d x (%d SWIR2 + %d VNIR/SWIR1 mineral) cube (%.1f MB) in %.2f s\n",
+           H, W, NB, N_MIN_B, (rad_cube.size() + min_cube.size()) * 4.0 / 1e6, io_s);
 
     // Build ROI lat/lon/elev, exact pixel AMF from UTC timestamp, and WorldCover/DEM surface context
     int Y = 2022, Mo = 8, Da = 15, hr = 4, mn = 28, sc = 26;
@@ -1505,6 +1542,7 @@ int main(int argc, char** argv) {
     samp_feats.reserve(4096);
     for (size_t p = 0; p < n_px; p += stride) {
         const float* L = rad_cube.data() + p * NB;
+        const float* M = min_cube.data() + p * N_MIN_B;
         float vr = L[b_c4 + 2];
         if (!std::isfinite(vr) || vr <= 0.08f || h_wc[p] == 80 || h_wc[p] == 70 || h_wc[p] == 50 || h_slope[p] > 28.0f) continue;
         std::array<float, KF> ft{};
@@ -1516,7 +1554,14 @@ int main(int argc, char** argv) {
         }
         float inv_n = 1.0f / sqrtf(n2);
         for (int i = 0; i < 15; ++i) ft[i] *= inv_n;
-        ft[15] = 0.35f * logf(std::max(0.02f, vr * inv_med_vref));
+        float m2 = 1e-12f;
+        for (int i = 0; i < N_MIN_B; ++i) {
+            float v = std::max(0.0f, M[i]);
+            ft[15 + i] = v; m2 += v * v;
+        }
+        float inv_m = (m2 > 1e-10f) ? (1.25f / sqrtf(m2)) : 0.0f;
+        for (int i = 0; i < N_MIN_B; ++i) ft[15 + i] *= inv_m;
+        ft[23] = 0.35f * logf(std::max(0.02f, vr * inv_med_vref));
         samp_feats.push_back(ft);
     }
     std::vector<float> h_centroids((size_t)K_CLUST * KF, 0.0f);
@@ -1541,7 +1586,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    float *d_rad = nullptr, *d_col_mu = nullptr, *d_inv_gain = nullptr;
+    float *d_rad = nullptr, *d_min = nullptr, *d_col_mu = nullptr, *d_inv_gain = nullptr;
     float *d_cent = nullptr, *d_ksum = nullptr;
     float *d_cl_mu = nullptr, *d_cl_cov4 = nullptr, *d_cl_w4 = nullptr, *d_cl_d4 = nullptr, *d_cl_mm4 = nullptr, *d_cl_linv = nullptr;
     float *d_cl_w4_d1 = nullptr, *d_cl_dd1 = nullptr, *d_cl_w4_d2 = nullptr, *d_cl_dd2 = nullptr;
@@ -1554,6 +1599,7 @@ int main(int argc, char** argv) {
     df64 *d_tile_mu = nullptr, *d_tile_cov4 = nullptr, *d_tile_cov2 = nullptr;
 
     CUDA_CHECK(cudaMalloc(&d_rad,       rad_cube.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_min,       min_cube.size() * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_col_mu,    (size_t)W * NB * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_inv_gain,  (size_t)W * NB * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_col_cnt,   (size_t)W * sizeof(int)));
@@ -1595,6 +1641,7 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMalloc(&d_flare,     n_px * sizeof(float)));
 
     CUDA_CHECK(cudaMemcpy(d_rad,   rad_cube.data(),    rad_cube.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_min,   min_cube.data(),    min_cube.size() * sizeof(float), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_cent,  h_centroids.data(), h_centroids.size() * sizeof(float), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_amf,   h_amf.data(),       n_px * sizeof(float), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_wc,    h_wc.data(),        n_px * sizeof(uint8_t), cudaMemcpyHostToDevice));
@@ -1615,14 +1662,14 @@ int main(int argc, char** argv) {
     k_compute_col_gain<<<W, 128>>>(d_col_mu, d_col_cnt, d_inv_gain, W);
     k_apply_col_destripe<<<grd, blk>>>(d_rad, d_inv_gain, H, W);
 
-    // Step 1: GPU Spectral K-Means (8 iterations, K=4..24 surface clusters!)
+    // Step 1: GPU Full-Spectrum (VNIR+SWIR1+SWIR2) Spectral K-Means (8 iterations, K=4..24 surface clusters!)
     for (int ki = 0; ki < 8; ++ki) {
         CUDA_CHECK(cudaMemset(d_ksum, 0, (size_t)K_CLUST * KF * sizeof(float)));
         CUDA_CHECK(cudaMemset(d_kcnt, 0, (size_t)K_CLUST * sizeof(int)));
-        k_kmeans_assign_accum<<<grd256, 256>>>(d_rad, d_wc, d_slope, d_cent, d_cid, d_ksum, d_kcnt, (int)n_px, K_CLUST, inv_med_vref, 1);
+        k_kmeans_assign_accum<<<grd256, 256>>>(d_rad, d_min, d_wc, d_slope, d_cent, d_cid, d_ksum, d_kcnt, (int)n_px, K_CLUST, inv_med_vref, 1);
         k_kmeans_update<<<K_CLUST, 32>>>(d_ksum, d_kcnt, d_cent, K_CLUST);
     }
-    k_kmeans_assign_accum<<<grd256, 256>>>(d_rad, d_wc, d_slope, d_cent, d_cid, d_ksum, d_kcnt, (int)n_px, K_CLUST, inv_med_vref, 0);
+    k_kmeans_assign_accum<<<grd256, 256>>>(d_rad, d_min, d_wc, d_slope, d_cent, d_cid, d_ksum, d_kcnt, (int)n_px, K_CLUST, inv_med_vref, 0);
 
     // Step 2a (Pass 1): Unmasked per-cluster mean + covariance + MAG1C (flags plumes > 450 ppm*m)
     k_cluster_mean_tiles<<<K_CLUST * N_TILES, 128>>>(d_rad, d_cid, d_wc, d_slope, nullptr, d_tile_mu, d_tile_cnt, (int)n_px, K_CLUST);
@@ -1914,7 +1961,7 @@ int main(int argc, char** argv) {
         printf("[OUT] Wrote %s (%dx%d, %.2f MB, v2 + DiffMF D1/D2)\n", out_path.c_str(), H, W, (48 + n_px * 37.0) / 1e6);
     }
 
-    cudaFree(d_rad); cudaFree(d_col_mu); cudaFree(d_inv_gain); cudaFree(d_col_cnt);
+    cudaFree(d_rad); cudaFree(d_min); cudaFree(d_col_mu); cudaFree(d_inv_gain); cudaFree(d_col_cnt);
     cudaFree(d_cent); cudaFree(d_ksum); cudaFree(d_kcnt); cudaFree(d_cid);
     cudaFree(d_tile_mu); cudaFree(d_tile_cnt); cudaFree(d_tile_cov4); cudaFree(d_tile_cov2);
     cudaFree(d_cl_mu); cudaFree(d_cl_cnt); cudaFree(d_cl_cov4); cudaFree(d_cl_w4); cudaFree(d_cl_d4); cudaFree(d_cl_mm4); cudaFree(d_cl_linv);
