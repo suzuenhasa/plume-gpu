@@ -37,6 +37,9 @@ def load_plumeout(path):
         if ver >= 2:
             d["c4d1"] = np.frombuffer(f.read(4 * N), np.float32).reshape(H, W)
             d["c4d2"] = np.frombuffer(f.read(4 * N), np.float32).reshape(H, W)
+        if ver >= 3:
+            d["c4unc"]  = np.frombuffer(f.read(4 * N), np.float32).reshape(H, W)
+            d["c4sens"] = np.frombuffer(f.read(4 * N), np.float32).reshape(H, W)
         return d
 
 
