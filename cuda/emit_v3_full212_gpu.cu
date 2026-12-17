@@ -1120,7 +1120,7 @@ int main(int argc, char** argv) {
     std::string out_path = "out/emit_v3.plumeout", plumes_json_path, geotiff_prefix;
     float wind_u10 = 4.0f, wind_to_deg = -1.0f, ps_hpa = 1013.25f, temp_k = 296.0f, alpha_shrink = 1e-10f, pwv_override = -1.0f;
     double lat_min = -90, lat_max = 90, lon_min = -180, lon_max = 180;
-    bool has_bbox = false;
+    bool has_bbox = false, spectf_strict = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -1129,6 +1129,7 @@ int main(int argc, char** argv) {
         else if (a == "--lut") lut_path = next();
         else if (a == "--surface-ctx") surf_path = next();
         else if (a == "--spectf-mask") spectf_mask_path = next();
+        else if (a == "--spectf-strict") spectf_strict = true;
         else if (a == "--out") out_path = next();
         else if (a == "--plumes-json") plumes_json_path = next();
         else if (a == "--geotiff-prefix") geotiff_prefix = next();
@@ -1345,7 +1346,11 @@ int main(int argc, char** argv) {
     }
 
     // Optional external spectf-gpu 7-band cloud/cirrus/water mask (.maskbin, exact NASA L2A_MASK parity!)
-    std::vector<uint8_t> stf_cloud, stf_cirrus, stf_water;
+    // Default (NASA L2B_CH4ENH-aligned): hard-masks opaque clouds (b0) + 1.38um cirrus (b1) + 1.0um water (b2)
+    // so 2.3um SWIR keeps real methane plumes shining through thin clouds, while tagging each plume with SpecTf prob (b4)!
+    // Pass --spectf-strict to also hard-mask all SpecTf > 0.51 thin-cloud pixels (lowest noise MAD, 0 cloud-edge spikes).
+    std::vector<uint8_t> stf_opaque, stf_cloud, stf_cirrus, stf_water;
+    std::vector<float>   stf_prob;
     bool has_stf_mask = false;
     if (!spectf_mask_path.empty()) {
         FILE* fm = fopen(spectf_mask_path.c_str(), "rb");
@@ -1358,18 +1363,22 @@ int main(int argc, char** argv) {
                 if (fread(b0.data(), 1, nf, fm) == nf && fread(b1.data(), 1, nf, fm) == nf &&
                     fread(b2.data(), 1, nf, fm) == nf && fread(b3.data(), 1, nf, fm) == nf &&
                     fread(b4.data(), 4, nf, fm) == nf && fread(b5.data(), 1, nf, fm) == nf) {
-                    stf_cloud.resize(n_px); stf_cirrus.resize(n_px); stf_water.resize(n_px);
+                    stf_opaque.resize(n_px); stf_cloud.resize(n_px); stf_cirrus.resize(n_px); stf_water.resize(n_px); stf_prob.resize(n_px);
                     for (int y = 0; y < H; ++y)
                         for (int x = 0; x < W; ++x) {
                             size_t pf = (size_t)(y0 + y) * W_full + (x0 + x);
                             size_t p  = (size_t)y * W + x;
-                            stf_cloud[p]  = b5[pf]; // SpecTf Cloud Flag (>0.51)
-                            stf_cirrus[p] = b1[pf]; // 1.38um Cirrus Flag
-                            stf_water[p]  = b2[pf]; // 1.00um Water Flag
+                            stf_opaque[p] = b0[pf]; // Opaque Cloud Flag (Band 0)
+                            stf_cirrus[p] = b1[pf]; // 1.38um Cirrus Flag (Band 1)
+                            stf_water[p]  = b2[pf]; // 1.00um Water Flag (Band 2)
+                            stf_prob[p]   = b4[pf]; // SpecTf Cloud Probability (Band 4)
+                            stf_cloud[p]  = b5[pf]; // SpecTf Cloud Flag >0.51 (Band 5)
                         }
                     has_stf_mask = true;
-                    printf("[SPECTF-MASK] Loaded %s (%dx%d exact NASA SpecTf + 1.38um Cirrus + 1.0um Water!)\n",
-                           spectf_mask_path.c_str(), H_full, W_full);
+                    printf("[SPECTF-MASK] Loaded %s (%dx%d | mode=%s: opaque+cirrus+water%s)\n",
+                           spectf_mask_path.c_str(), H_full, W_full,
+                           spectf_strict ? "STRICT" : "SWIR-CH4",
+                           spectf_strict ? "+SpecTf-hard" : "+SpecTf-QC-tag");
                 }
             }
             fclose(fm);
@@ -1395,7 +1404,7 @@ int main(int argc, char** argv) {
             float r2200 = L[b2200] * k_rho / mLUT.e0[b2200];
 
             bool is_cloud = has_stf_mask
-                ? (stf_cloud[p] != 0 || stf_cirrus[p] != 0)
+                ? (spectf_strict ? (stf_cloud[p] != 0 || stf_cirrus[p] != 0) : (stf_opaque[p] != 0 || stf_cirrus[p] != 0))
                 : (r507 > 0.48f && r560 > 0.48f && r865 > 0.45f && (r507 / std::max(r2200, 0.05f)) > 0.90f);
             float ndwi = (r560 - r865) / std::max(r560 + r865, 1e-4f);
             bool is_water = has_stf_mask
@@ -1620,7 +1629,7 @@ int main(int argc, char** argv) {
 
     // Connected-component plume detection
     std::vector<uint8_t> vis(n_px, 0);
-    struct PlumeInfo { int n_px; double lat_c, lon_c, lat_orig, lon_orig, ime_kg, q_kghr, q_sig_kghr, pk_imap, pk_mf, mean_co2, wind_align; bool flare_near; };
+    struct PlumeInfo { int n_px; double lat_c, lon_c, lat_orig, lon_orig, ime_kg, q_kghr, q_sig_kghr, pk_imap, pk_mf, mean_co2, wind_align; bool flare_near; float stf_prob; };
     std::vector<PlumeInfo> plumes;
     double pt_scale = ((double)ps_hpa / 1013.25) * (296.0 / std::max(220.0, (double)temp_k));
     double kg_per_ppmm_px = 2.4793e15 * pt_scale * (16.043e-3 / 6.02214076e23) * 1e4 * 3600.0;
@@ -1683,7 +1692,13 @@ int main(int argc, char** argv) {
                 double q_sig = q_kghr * sqrt(rel_w * rel_w + rel_r * rel_r);
                 bool fn = false;
                 for (const auto& sf : swir_flares) if (hypot((sf.lat - l_orig) * 111320.0, (sf.lon - lo_orig) * cosl * 111320.0) < 600.0) { fn = true; break; }
-                plumes.push_back({cnt, lc, loc, l_orig, lo_orig, ime, q_kghr, q_sig, pk_i, pk_m, sco2 / cnt, align, fn});
+                float p_stf = -1.0f;
+                if (has_stf_mask) {
+                    double sp = 0.0;
+                    for (int m_id : members) { float v = stf_prob[m_id]; if (v >= 0.0f) sp += v; }
+                    p_stf = (float)(sp / std::max(1, cnt));
+                }
+                plumes.push_back({cnt, lc, loc, l_orig, lo_orig, ime, q_kghr, q_sig, pk_i, pk_m, sco2 / cnt, align, fn, p_stf});
             }
         }
     }
@@ -1691,10 +1706,15 @@ int main(int argc, char** argv) {
     printf("[PLUMES] Detected %zu surface-screened CH4 plumes (212-band exact full-spectrum!):\n", plumes.size());
     for (size_t i = 0; i < std::min<size_t>(plumes.size(), 10); ++i) {
         const auto& pl = plumes[i];
-        printf("  #%zu: orig=(%.4fN, %.4fE) | %4d px (%.2f km^2) | peak NL=%.0f vs MF=%.0f | align=%.2f | Q=%.0f +/- %.0f kg/hr (%.2f t/hr)%s\n",
+        char qc_buf[48] = "";
+        if (pl.stf_prob >= 0.0f) {
+            if (pl.stf_prob > 0.51f) snprintf(qc_buf, sizeof(qc_buf), " [THIN-CLOUD p=%.2f]", pl.stf_prob);
+            else                     snprintf(qc_buf, sizeof(qc_buf), " [CLEAR p=%.2f]", pl.stf_prob);
+        }
+        printf("  #%zu: orig=(%.4fN, %.4fE) | %4d px (%.2f km^2) | peak NL=%.0f vs MF=%.0f | align=%.2f | Q=%.0f +/- %.0f kg/hr (%.2f t/hr)%s%s\n",
                i + 1, pl.lat_orig, pl.lon_orig, pl.n_px, pl.n_px * 3600.0 / 1e6,
                pl.pk_imap, pl.pk_mf, pl.wind_align, pl.q_kghr, pl.q_sig_kghr, pl.q_kghr / 1000.0,
-               pl.flare_near ? " [60m-SWIR-FLARE!]" : "");
+               pl.flare_near ? " [60m-SWIR-FLARE!]" : "", qc_buf);
     }
 
     if (!plumes_json_path.empty()) {
@@ -1708,8 +1728,8 @@ int main(int argc, char** argv) {
             size_t ne = std::min<size_t>(plumes.size(), 15);
             for (size_t i = 0; i < ne; ++i) {
                 const auto& pl = plumes[i];
-                fprintf(fj, "    {\"rank\": %zu, \"lat_orig\": %.5f, \"lon_orig\": %.5f, \"n_px\": %d, \"peak_imap_ppmm\": %.1f, \"peak_mf_ppmm\": %.1f, \"wind_align\": %.3f, \"q_kghr\": %.1f, \"q_sigma_kghr\": %.1f, \"swir_flare_60m\": %s}%s\n",
-                        i + 1, pl.lat_orig, pl.lon_orig, pl.n_px, pl.pk_imap, pl.pk_mf, pl.wind_align, pl.q_kghr, pl.q_sig_kghr, pl.flare_near ? "true" : "false", (i + 1 < ne ? "," : ""));
+                fprintf(fj, "    {\"rank\": %zu, \"lat_orig\": %.5f, \"lon_orig\": %.5f, \"n_px\": %d, \"peak_imap_ppmm\": %.1f, \"peak_mf_ppmm\": %.1f, \"wind_align\": %.3f, \"q_kghr\": %.1f, \"q_sigma_kghr\": %.1f, \"swir_flare_60m\": %s, \"spectf_cloud_prob\": %.3f}%s\n",
+                        i + 1, pl.lat_orig, pl.lon_orig, pl.n_px, pl.pk_imap, pl.pk_mf, pl.wind_align, pl.q_kghr, pl.q_sig_kghr, pl.flare_near ? "true" : "false", pl.stf_prob, (i + 1 < ne ? "," : ""));
             }
             fprintf(fj, "  ]\n}\n");
             fclose(fj);

@@ -60,6 +60,19 @@ Fuses **4 independent public sources** around each plume's ERA5-traced **upwind 
 - **NASA VIIRS 375 m Thermal Archive (`VNP14IMG.002` + `VJ114IMG.002`, ±3 day window) + Native 60 m EMIT SWIR Blackbody Flare Detector (`2455/2137 nm` Planck tail):** Separates **active burning gas flares** (`ACTIVE_FLARE_OR_COMBUSTION`), **extinguished flares** (`EXTINGUISHED_FLARE_COLD_VENT` — hot on adjacent days, cold on overpass day), **cold unlit vents/fugitive leaks** (`COLD_UNLIT_VENT_OR_FUGITIVE_LEAK`), and **poorly wind-aligned terrain artifacts** (`TERRAIN_OR_CLUTTER_SUSPECT`).
 - **Honest IME Uncertainty & Low-Wind Flagging:** Reports `Q ± σ_Q [kg/hr]` combining Varon et al. wind/LES uncertainty (`±30%`, widening to `±45%` with `LOW_WIND_IME_UNCERTAIN` when `U₁₀ < 2 m/s`) and retrieval noise.
 
+### 4. End-to-End `spectf-gpu` Cloud/Cirrus/Water Integration (Cloudy Permian A/B Stress Test)
+`bin/emit-v3-gpu` plugs directly into [`spectf-gpu`](https://github.com/suzuenhasa/spectf-gpu) (`--spectf-mask <scene.maskbin>`) for GPU-accelerated NASA PNAS 2025 `SpecTf` + `1.38 µm` cirrus + `1.00 µm` water masking. Testing on a heavily clouded Permian Basin scene (**`2023-06-16`, `59.3%` SpecTf clouds + `6` NASA-verified CH₄ plumes**) revealed an important SWIR spectroscopy insight:
+
+![Cloudy Permian Basin A/B Stress Test with spectf-gpu](assets/cloudy_permian_spectf_ab.png)
+
+| `emit-v3-gpu` Mode (`20230616T211419`, `3.8 s` GPU) | Masked Cloud Px | `D0` / `D1` `r` vs NASA v3 | Full-Map `D1` MAD | Verified NASA Plumes | Auto-Flagged Candidates / Notes |
+|---|---:|---:|---:|---:|---|
+| Without `--spectf-mask` (basic visible heuristic) | `31,816` (`2.0%`) | `0.9467` / `0.9626` | `351.7 ppm·m` | `6 / 6` | `77` raw (`13,533` thin-cloud spikes, no QC tags) |
+| **With `--spectf-mask` (default `SWIR-CH4` mode)** | **`88,435` (`5.6%` opaque+cirrus)** | **`0.9578` / `0.9664`** | `354.0 ppm·m` | **`6 / 6` (`100%`)** | Highest NASA parity (`2.02M` px) + tags every plume `[CLEAR]` vs `[THIN-CLOUD p=...]` |
+| **With `--spectf-mask --spectf-strict` (`SpecTf > 0.51`)** | **`943,109` (`59.3%`)** | `0.7583` / `0.7883` | **`290.0 ppm·m`** (`-17%`!) | `3 / 6` *(3 shine through thin clouds!)* | **`5` candidates (`0` cloud spikes — `13,533` spikes eliminated!)** |
+
+- **Why two modes exist:** Optically thin clouds (`SpecTf = 1.0`, `TradCloud = 0%`) ruin surface reflectance/mineralogy, but `2.3 µm` SWIR still penetrates them — 3 of NASA's 6 verified Permian super-emitters (`1022`, `1023`, `1024`) shine right through thin clouds! Default `--spectf-mask` matches NASA `L2B_CH4ENH` by hard-masking opaque clouds/cirrus/water while attaching `SpecTf` cloud probabilities as plume QC tags; `--spectf-strict` gives strict clear-sky-only masking with `0` cloud-edge spikes.
+
 ## Known Limitations, Gotchas & Edge Cases
 
 - **Active Gas Flare SWIR Blackbody Contamination (False Negatives at the Stack):** Burning flares (`1,000–1,800 K`) emit a strong Planck thermal tail into `2.1–2.5 µm`, violating solar-reflection Beer–Lambert assumptions and causing saturated or negative methane retrievals right on the stack pixel. `plume-gpu` flags `60 m` SWIR blackbody pixels natively on GPU and cross-checks NASA VIIRS `375 m` hotspots (`±3 days`).
