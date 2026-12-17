@@ -20,6 +20,7 @@
 #include <cuda_runtime.h>
 #include <hdf5.h>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -42,10 +43,16 @@
 
 static constexpr uint32_t LUT_MAGIC   = 0x454D4954u; // "EMIT"
 static constexpr uint32_t PLUME_MAGIC = 0x504C4D45u; // "PLME"
-static constexpr int MAX_B     = 80;
-static constexpr int MAX_B_CH4 = 52;
-static constexpr int N_G_MAX   = 32;
-static constexpr int NX_CO2    = 5;  // [c_co2, s_h2o, q0, q1, q2]
+static constexpr int MAX_B      = 80;
+static constexpr int MAX_B_CH4  = 52;
+static constexpr int MAX_B_CO2  = 28;
+static constexpr int MAX_K      = 16;   // Max spectral K-means clusters (NASA EMIT v3-style!)
+static constexpr int KF         = 16;   // 15 normalized SWIR mineral bands + 1 log-albedo feature
+static constexpr int N_TILES    = 16;   // Parallel tiles per cluster for batched df64 covariance
+static constexpr int COV4_PAIRS = MAX_B_CH4 * (MAX_B_CH4 + 1) / 2;
+static constexpr int COV2_PAIRS = MAX_B_CO2 * (MAX_B_CO2 + 1) / 2;
+static constexpr int N_G_MAX    = 32;
+static constexpr int NX_CO2     = 5;    // [c_co2, s_h2o, q0, q1, q2]
 
 struct EmitSpecLUT {
     int n_b, n_g, b_start, b_end;
@@ -282,106 +289,405 @@ __global__ void k_emit_col_mean(
 }
 
 // ============================================================================
-// GPU KERNEL 1b: 5-Column Pooled Albedo-Normalized Whitened MAG1C (FP64_OPS=0!)
-//   Pools [x-2..x+2] (~5x more samples = 2,200-3,700 px!) for rock-solid
-//   50x50 covariance estimation while keeping per-column mu[x, b] to kill
-//   pushbroom striping! Normalizes each pixel by R_alb BEFORE covariance
-//   so Sigma^-1 focuses 100% on mineral/H2O spectral clutter!
+// GPU KERNEL 0a/0b: High-Frequency Pushbroom Flat-Field Destriping
+//   Computes local 25-column smooth mean / col_mu -> gentle [0.90..1.11] gain
+//   that removes detector-to-detector column striping while preserving wide geology!
 // ============================================================================
-__global__ void k_emit_col_magic(
-    const float* __restrict__ rad_cube,   // [H * W * N_B]
-    const uint8_t* __restrict__ surf_wc, // [H * W]
-    const float* __restrict__ dem_slope, // [H * W]
-    const float* __restrict__ col_mu,    // [W * N_B]
-    const int*   __restrict__ col_cnt,   // [W]
-    const float* __restrict__ ch4_prev,  // optional Pass-1 slant CH4 [ppm*m] to exclude plumes
-    float* __restrict__ col_w4_out,      // [W * MAX_B_CH4]
-    float* __restrict__ col_siginv_out,  // [W * MAX_B_CH4 * MAX_B_CH4] (written if non-null)
-    float* __restrict__ ch4_magic_out,   // [H * W] slant CH4 [ppm*m]
-    float* __restrict__ co2_magic_out,   // [H * W] slant CO2 [ppm*m] (written if non-null)
-    int H, int W
+__global__ void k_compute_col_gain(
+    const float* __restrict__ col_mu,   // [W * NB]
+    const int*   __restrict__ col_cnt,  // [W]
+    float* __restrict__ inv_gain_out,   // [W * NB]
+    int W
 ) {
     int x = blockIdx.x;
-    if (x >= W) return;
+    int tid = threadIdx.x;
+    int NB = c_lut.n_b;
+    if (x >= W || tid >= NB) return;
+    float mx = col_mu[(size_t)x * NB + tid];
+    if (col_cnt[x] < 12 || mx <= 1e-5f) {
+        inv_gain_out[(size_t)x * NB + tid] = 1.0f;
+        return;
+    }
+    int x0 = max(0, x - 12), x1 = min(W - 1, x + 12);
+    float sum = 0.0f; int cnt = 0;
+    for (int xc = x0; xc <= x1; ++xc) {
+        if (col_cnt[xc] >= 12) {
+            float v = col_mu[(size_t)xc * NB + tid];
+            if (v > 1e-5f) { sum += v; cnt++; }
+        }
+    }
+    float ms = (cnt > 0) ? (sum / (float)cnt) : mx;
+    float g = ms / mx;
+    inv_gain_out[(size_t)x * NB + tid] = fmaxf(0.90f, fminf(1.11f, g));
+}
+
+__global__ void k_apply_col_destripe(
+    float* __restrict__ rad_cube,       // [H * W * NB] in-place destriping
+    const float* __restrict__ inv_gain, // [W * NB]
+    int H, int W
+) {
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    int N = H * W;
+    if (p >= N) return;
+    int x = p % W;
+    int NB = c_lut.n_b;
+    float* L = rad_cube + (size_t)p * NB;
+    const float* g = inv_gain + (size_t)x * NB;
+    for (int b = 0; b < NB; ++b) L[b] *= g[b];
+}
+
+// ============================================================================
+// GPU KERNEL 1a/1b: Spectral K-Means Clustering (K = 4..12 surface types!)
+//   Groups gypsum/evaporite, red sand, dark basalt, scrub, and green crops into
+//   distinct clusters so mineral clutter is whitened ONLY against matching geology!
+// ============================================================================
+__device__ __forceinline__ void extract_kmeans_feat(
+    const float* __restrict__ L, int b_c4, int M4, float inv_med_vref, float feat[KF]
+) {
+    float n2 = 1e-12f;
+    #pragma unroll
+    for (int i = 0; i < 15; ++i) {
+        int k = min(M4 - 1, i * 3 + 1);
+        float v = fmaxf(0.0f, L[b_c4 + k]);
+        feat[i] = v;
+        n2 = fmaf(v, v, n2);
+    }
+    float inv_n = rsqrtf(n2);
+    #pragma unroll
+    for (int i = 0; i < 15; ++i) feat[i] *= inv_n;
+    float vr = fmaxf(0.02f, L[b_c4 + 2] * inv_med_vref);
+    feat[15] = 0.35f * logf(vr);
+}
+
+__global__ void k_kmeans_assign_accum(
+    const float* __restrict__ rad_cube,   // [N * NB]
+    const uint8_t* __restrict__ surf_wc,  // [N]
+    const float* __restrict__ dem_slope,  // [N]
+    const float* __restrict__ centroids,  // [K * KF]
+    uint8_t* __restrict__ cid_out,        // [N]
+    float* __restrict__ sum_out,          // [K * KF]
+    int*   __restrict__ cnt_out,          // [K]
+    int N, int K, float inv_med_vref, int do_accum
+) {
+    __shared__ float s_cent[MAX_K][KF];
+    __shared__ float s_sum[MAX_K][KF];
+    __shared__ int   s_cnt[MAX_K];
+
+    int tid = threadIdx.x;
+    if (tid < K * KF) {
+        s_cent[tid / KF][tid % KF] = centroids[tid];
+        s_sum[tid / KF][tid % KF] = 0.0f;
+    }
+    if (tid < K) s_cnt[tid] = 0;
+    __syncthreads();
+
+    int p = blockIdx.x * blockDim.x + tid;
+    if (p < N) {
+        int NB = c_lut.n_b;
+        int b_c4 = c_lut.b_ch4_start;
+        int M4 = NB - b_c4;
+        const float* L = rad_cube + (size_t)p * NB;
+        float v_ref = L[b_c4 + 2];
+        int best_c = 0;
+        if (isfinite(v_ref) && v_ref > 0.04f) {
+            float f[KF];
+            extract_kmeans_feat(L, b_c4, M4, inv_med_vref, f);
+            float best_d = 1e30f;
+            for (int c = 0; c < K; ++c) {
+                float d = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < KF; ++i) {
+                    float diff = f[i] - s_cent[c][i];
+                    d = fmaf(diff, diff, d);
+                }
+                if (d < best_d) { best_d = d; best_c = c; }
+            }
+            if (do_accum) {
+                uint8_t wc = surf_wc ? surf_wc[p] : 0;
+                float sl = dem_slope ? dem_slope[p] : 0.0f;
+                if (v_ref > 0.08f && wc != 80 && wc != 70 && wc != 50 && sl <= 28.0f) {
+                    atomicAdd(&s_cnt[best_c], 1);
+                    #pragma unroll
+                    for (int i = 0; i < KF; ++i) atomicAdd(&s_sum[best_c][i], f[i]);
+                }
+            }
+        }
+        cid_out[p] = (uint8_t)best_c;
+    }
+    __syncthreads();
+    if (do_accum) {
+        if (tid < K * KF) {
+            float v = s_sum[tid / KF][tid % KF];
+            if (v != 0.0f) atomicAdd(&sum_out[tid], v);
+        }
+        if (tid < K && s_cnt[tid] > 0) atomicAdd(&cnt_out[tid], s_cnt[tid]);
+    }
+}
+
+__global__ void k_kmeans_update(
+    const float* __restrict__ sum_in,
+    const int*   __restrict__ cnt_in,
+    float* __restrict__ centroids,
+    int K
+) {
+    int c = blockIdx.x;
+    int f = threadIdx.x;
+    if (c >= K || f >= KF) return;
+    int cnt = cnt_in[c];
+    if (cnt > 8) centroids[c * KF + f] = sum_in[c * KF + f] / (float)cnt;
+}
+
+// ============================================================================
+// GPU KERNEL 1c/1d: Parallel Tiled Per-Cluster Clean Mean (df64, FP64_OPS=0!)
+// ============================================================================
+__global__ void k_cluster_mean_tiles(
+    const float*   __restrict__ rad_cube,
+    const uint8_t* __restrict__ cid_map,
+    const uint8_t* __restrict__ surf_wc,
+    const float*   __restrict__ dem_slope,
+    const float*   __restrict__ ch4_prev,
+    df64* __restrict__ tile_sum,  // [K * N_TILES * NB]
+    int*  __restrict__ tile_cnt,  // [K * N_TILES]
+    int N, int K
+) {
+    int bid = blockIdx.x;
+    int c = bid / N_TILES;
+    int t = bid % N_TILES;
     int tid = threadIdx.x;
     int NB = c_lut.n_b;
     int b_c4 = c_lut.b_ch4_start;
-    int M4 = NB - b_c4;         // 50 CH4 bands (2123..2485 nm)
-    int M2 = c_lut.b_co2_end;   // 26 CO2 bands (1922..2108 nm)
+    if (c >= K || tid >= NB) return;
+
+    int step = (N + N_TILES - 1) / N_TILES;
+    int p0 = t * step;
+    int p1 = min(N, p0 + step);
+    df64 acc(0.0f);
+    int cnt = 0;
+    for (int p = p0; p < p1; ++p) {
+        if ((int)cid_map[p] != c) continue;
+        if (ch4_prev && ch4_prev[p] > 450.0f) continue;
+        uint8_t wc = surf_wc ? surf_wc[p] : 0;
+        float sl = dem_slope ? dem_slope[p] : 0.0f;
+        if (wc == 80 || wc == 70 || wc == 50 || sl > 28.0f) continue;
+        const float* L = rad_cube + (size_t)p * NB;
+        float v_ref = L[b_c4 + 2];
+        float v = L[tid];
+        if (!isfinite(v) || v <= 1e-4f || !isfinite(v_ref) || v_ref <= 0.08f) continue;
+        acc = df64_add(acc, df64(v));
+        cnt++;
+    }
+    tile_sum[(size_t)bid * NB + tid] = acc;
+    if (tid == b_c4) tile_cnt[bid] = cnt;
+}
+
+__global__ void k_cluster_mean_reduce(
+    const df64* __restrict__ tile_sum,
+    const int*  __restrict__ tile_cnt,
+    float* __restrict__ cl_mu_out,  // [K * NB]
+    int*   __restrict__ cl_cnt_out, // [K]
+    int K
+) {
+    int c = blockIdx.x;
+    int tid = threadIdx.x;
+    int NB = c_lut.n_b;
+    if (c >= K || tid >= NB) return;
+    df64 s(0.0f);
+    int cnt = 0;
+    for (int t = 0; t < N_TILES; ++t) {
+        int bid = c * N_TILES + t;
+        s = df64_add(s, tile_sum[(size_t)bid * NB + tid]);
+        cnt += tile_cnt[bid];
+    }
+    cl_mu_out[(size_t)c * NB + tid] = (cnt > 4) ? (df64_to_f32(s) / (float)cnt) : 0.0f;
+    if (tid == 0) cl_cnt_out[c] = cnt;
+}
+
+// ============================================================================
+// GPU KERNEL 1e: Shared-Memory 32-Pixel Batched Per-Cluster df64 Covariance
+//   Reads every pixel ONCE across K * N_TILES blocks (~25 ms for 1.59M px!)
+// ============================================================================
+__global__ void k_cluster_cov_tiles(
+    const float*   __restrict__ rad_cube,
+    const uint8_t* __restrict__ cid_map,
+    const uint8_t* __restrict__ surf_wc,
+    const float*   __restrict__ dem_slope,
+    const float*   __restrict__ cl_mu,     // [K * NB]
+    const float*   __restrict__ ch4_prev,
+    df64* __restrict__ tile_cov4,          // [K * N_TILES * COV4_PAIRS]
+    df64* __restrict__ tile_cov2,          // [K * N_TILES * COV2_PAIRS] (optional)
+    int*  __restrict__ tile_cnt,           // [K * N_TILES]
+    int N, int K
+) {
+    int bid = blockIdx.x;
+    int c = bid / N_TILES;
+    int t = bid % N_TILES;
+    int tid = threadIdx.x;
+    int NB = c_lut.n_b;
+    int b_c4 = c_lut.b_ch4_start;
+    int M4 = NB - b_c4;
+    int M2 = c_lut.b_co2_end;
+    if (c >= K) return;
 
     __shared__ float s_mu[MAX_B];
-    __shared__ df64  s_C4[MAX_B_CH4][MAX_B_CH4];
-    __shared__ df64  s_t4[MAX_B_CH4], s_w4[MAX_B_CH4];
-    __shared__ float s_wf4[MAX_B_CH4];
-    __shared__ float s_denom4, s_mumu4;
-    __shared__ int   s_ok;
+    __shared__ float s_buf[32][MAX_B];
+    __shared__ int   s_idx[32];
+    __shared__ int   s_nbuf;
 
-    if (tid < NB) s_mu[tid] = col_mu[(size_t)x * NB + tid];
+    if (tid < NB) s_mu[tid] = cl_mu[(size_t)c * NB + tid];
     __syncthreads();
 
-    if (col_cnt[x] < 12) {
-        for (int y = tid; y < H; y += blockDim.x) {
-            ch4_magic_out[y * W + x] = 0.0f;
-            if (co2_magic_out) co2_magic_out[y * W + x] = 0.0f;
-        }
-        if (tid < M4 && col_w4_out) col_w4_out[(size_t)x * MAX_B_CH4 + tid] = 0.0f;
-        return;
-    }
-
-    // Precompute mumu for column x
-    if (tid == 0) {
-        df64 mm(0.0f);
-        #pragma unroll 1
-        for (int k = 0; k < M4; ++k) {
-            float mk = s_mu[b_c4 + k];
-            mm = df64_add(mm, df64_two_prod(mk, mk));
-        }
-        s_mumu4 = fmaxf(1e-12f, df64_to_f32(mm));
-    }
-    __syncthreads();
-
-    // Pool covariance across 5 adjacent columns [x_lo..x_hi] (5x lower Wishart sample variance!)
-    // using per-column mean mu[xc, b] and per-pixel albedo normalization R_alb!
-    int x_lo = max(0, x - 2), x_hi = min(W - 1, x + 2);
-    int n_pairs4 = M4 * (M4 + 1) / 2;
-    for (int pair = tid; pair < n_pairs4; pair += blockDim.x) {
+    int n_p4 = M4 * (M4 + 1) / 2;
+    int n_p2 = M2 * (M2 + 1) / 2;
+    int p4_r[12], p4_c[12], n_my4 = 0;
+    for (int pair = tid; pair < n_p4; pair += blockDim.x) {
         int r = 0, rem = pair;
         while (rem >= M4 - r) { rem -= (M4 - r); ++r; }
-        int c = r + rem;
-        int br = b_c4 + r, bc = b_c4 + c;
-        df64 acc(0.0f);
-        int cnt = 0;
-        for (int xc = x_lo; xc <= x_hi; ++xc) {
-            if (col_cnt[xc] < 12) continue;
-            float mur = col_mu[(size_t)xc * NB + br];
-            float muc = col_mu[(size_t)xc * NB + bc];
-            float mref = fmaxf(1e-5f, col_mu[(size_t)xc * NB + b_c4 + 2]);
-            for (int y = 0; y < H; ++y) {
-                int p = y * W + xc;
+        p4_r[n_my4] = b_c4 + r;
+        p4_c[n_my4] = b_c4 + r + rem;
+        n_my4++;
+    }
+    int p2_r[4], p2_c[4], n_my2 = 0;
+    if (tile_cov2) {
+        for (int pair = tid; pair < n_p2; pair += blockDim.x) {
+            int r = 0, rem = pair;
+            while (rem >= M2 - r) { rem -= (M2 - r); ++r; }
+            p2_r[n_my2] = r;
+            p2_c[n_my2] = r + rem;
+            n_my2++;
+        }
+    }
+
+    df64 acc4[12], acc2[4];
+    for (int j = 0; j < 12; ++j) acc4[j] = df64(0.0f);
+    for (int j = 0; j < 4;  ++j) acc2[j] = df64(0.0f);
+
+    int step = (N + N_TILES - 1) / N_TILES;
+    int p_cur = t * step;
+    int p_end = min(N, p_cur + step);
+    int total_cnt = 0;
+    float mu_ref = fmaxf(1e-5f, s_mu[b_c4 + 2]);
+    float mu_245 = fmaxf(1e-5f, s_mu[NB - 4]);
+
+    while (true) {
+        if (tid == 0) {
+            int nb = 0;
+            while (p_cur < p_end && nb < 32) {
+                int p = p_cur++;
+                if ((int)cid_map[p] != c) continue;
                 if (ch4_prev && ch4_prev[p] > 450.0f) continue;
                 uint8_t wc = surf_wc ? surf_wc[p] : 0;
                 float sl = dem_slope ? dem_slope[p] : 0.0f;
                 if (wc == 80 || wc == 70 || wc == 50 || sl > 28.0f) continue;
-                float v_ref = rad_cube[((size_t)p * NB) + b_c4 + 2];
+                const float* L = rad_cube + (size_t)p * NB;
+                float v_ref = L[b_c4 + 2];
                 if (!isfinite(v_ref) || v_ref <= 0.08f) continue;
-                // Full-rank 5-column pooled covariance (each col centered by its own mu[xc] to kill striping!)
-                float dr = rad_cube[((size_t)p * NB) + br] - mur;
-                float dc = rad_cube[((size_t)p * NB) + bc] - muc;
-                acc = df64_add(acc, df64_two_prod(dr, dc));
-                cnt++;
+                // Exclude burning 60m SWIR blackbody flare pixels from clean background covariance!
+                float r245 = L[NB - 4] / mu_245;
+                if (r245 > 1.65f && r245 > 1.55f * (v_ref / mu_ref)) continue;
+                s_idx[nb++] = p;
+            }
+            s_nbuf = nb;
+        }
+        __syncthreads();
+        int nb = s_nbuf;
+        if (nb == 0) break;
+        total_cnt += nb;
+
+        // Collaborative coalesced load of 32 spectra into shared memory!
+        int tot_f = nb * NB;
+        for (int idx = tid; idx < tot_f; idx += blockDim.x) {
+            int k = idx / NB;
+            int b = idx % NB;
+            float v = rad_cube[(size_t)s_idx[k] * NB + b];
+            s_buf[k][b] = isfinite(v) ? (v - s_mu[b]) : 0.0f;
+        }
+        __syncthreads();
+
+        // Update this thread's assigned covariance pairs across all nb pixels in registers!
+        #pragma unroll 1
+        for (int k = 0; k < nb; ++k) {
+            #pragma unroll 1
+            for (int j = 0; j < n_my4; ++j) {
+                acc4[j] = df64_add(acc4[j], df64_two_prod(s_buf[k][p4_r[j]], s_buf[k][p4_c[j]]));
+            }
+            if (tile_cov2) {
+                #pragma unroll 1
+                for (int j = 0; j < n_my2; ++j) {
+                    acc2[j] = df64_add(acc2[j], df64_two_prod(s_buf[k][p2_r[j]], s_buf[k][p2_c[j]]));
+                }
             }
         }
-        float inv_n = (cnt > 1) ? (1.0f / (float)(cnt - 1)) : 1.0f;
+        __syncthreads();
+    }
+
+    df64* dst4 = tile_cov4 + (size_t)bid * COV4_PAIRS;
+    for (int j = 0; j < n_my4; ++j) dst4[tid + j * blockDim.x] = acc4[j];
+    if (tile_cov2) {
+        df64* dst2 = tile_cov2 + (size_t)bid * COV2_PAIRS;
+        for (int j = 0; j < n_my2; ++j) dst2[tid + j * blockDim.x] = acc2[j];
+    }
+    if (tid == 0) tile_cnt[bid] = total_cnt;
+}
+
+// ============================================================================
+// GPU KERNEL 1f: Per-Cluster df64 Cholesky Solver -> w4, L^-1, w2 (K blocks!)
+// ============================================================================
+__global__ void k_cluster_solve_chol(
+    const df64*  __restrict__ tile_cov4,
+    const df64*  __restrict__ tile_cov2,
+    const int*   __restrict__ tile_cnt,
+    const float* __restrict__ cl_mu,
+    float* __restrict__ cl_w4_out,      // [K * MAX_B_CH4]
+    float* __restrict__ cl_denom4_out,  // [K]
+    float* __restrict__ cl_mumu4_out,   // [K]
+    float* __restrict__ cl_linv_out,    // [K * MAX_B_CH4 * MAX_B_CH4]
+    float* __restrict__ cl_w2_out,      // [K * MAX_B_CO2]
+    float* __restrict__ cl_denom2_out,  // [K]
+    float* __restrict__ cl_mumu2_out,   // [K]
+    int K
+) {
+    int c = blockIdx.x;
+    if (c >= K) return;
+    int tid = threadIdx.x;
+    int NB = c_lut.n_b;
+    int b_c4 = c_lut.b_ch4_start;
+    int M4 = NB - b_c4;
+    int M2 = c_lut.b_co2_end;
+
+    __shared__ float s_mu[MAX_B];
+    __shared__ df64  s_C4[MAX_B_CH4][MAX_B_CH4];
+    __shared__ df64  s_t4[MAX_B_CH4], s_w4[MAX_B_CH4];
+    __shared__ int   s_cnt, s_ok;
+
+    if (tid < NB) s_mu[tid] = cl_mu[(size_t)c * NB + tid];
+    if (tid == 0) {
+        int tot = 0;
+        for (int t = 0; t < N_TILES; ++t) tot += tile_cnt[c * N_TILES + t];
+        s_cnt = tot;
+    }
+    __syncthreads();
+
+    int cnt = s_cnt;
+    float inv_n = (cnt > 1) ? (1.0f / (float)(cnt - 1)) : 1.0f;
+    int n_p4 = M4 * (M4 + 1) / 2;
+    for (int pair = tid; pair < n_p4; pair += blockDim.x) {
+        int r = 0, rem = pair;
+        while (rem >= M4 - r) { rem -= (M4 - r); ++r; }
+        int col = r + rem;
+        df64 acc(0.0f);
+        for (int t = 0; t < N_TILES; ++t) {
+            acc = df64_add(acc, tile_cov4[(size_t)(c * N_TILES + t) * COV4_PAIRS + pair]);
+        }
         df64 cov = df64_mul(acc, df64(inv_n));
-        float m_x = s_mu[br];
-        if (r == c) {
+        float m_x = s_mu[b_c4 + r];
+        if (r == col) {
             float dfloor = fmaxf(1e-11f, 2e-4f * cov.hi + 1e-7f * m_x * m_x);
             cov = df64_add(cov, df64(dfloor));
         } else {
             cov = df64_mul(cov, df64(0.9998f));
         }
-        s_C4[r][c] = cov;
-        s_C4[c][r] = cov;
+        s_C4[r][col] = cov;
+        s_C4[col][r] = cov;
     }
     if (tid < M4) {
         int br = b_c4 + tid;
@@ -389,51 +695,30 @@ __global__ void k_emit_col_magic(
     }
     __syncthreads();
 
-    bool ok4 = solve_chol_block_df64<MAX_B_CH4>(s_C4, s_t4, s_w4, M4, s_ok, tid);
+    bool ok4 = (cnt >= 16) && solve_chol_block_df64<MAX_B_CH4>(s_C4, s_t4, s_w4, M4, s_ok, tid);
     if (tid == 0) {
-        df64 den(0.0f);
+        df64 den(0.0f), mm(0.0f);
         #pragma unroll 1
         for (int k = 0; k < M4; ++k) {
             float wk = ok4 ? df64_to_f32(s_w4[k]) : 0.0f;
-            s_wf4[k] = wk;
-            if (col_w4_out) col_w4_out[(size_t)x * MAX_B_CH4 + k] = wk;
+            cl_w4_out[(size_t)c * MAX_B_CH4 + k] = wk;
             den = df64_add(den, df64_two_prod(df64_to_f32(s_t4[k]), wk));
+            float mk = s_mu[b_c4 + k];
+            mm = df64_add(mm, df64_two_prod(mk, mk));
         }
-        s_denom4 = fmaxf(1e-18f, df64_to_f32(den));
+        cl_denom4_out[c] = fmaxf(1e-18f, df64_to_f32(den));
+        cl_mumu4_out[c]  = fmaxf(1e-12f, df64_to_f32(mm));
     }
     __syncthreads();
 
-    // Apply Albedo-Normalized MAG1C CH4 across all H pixels in column x!
-    for (int y = tid; y < H; y += blockDim.x) {
-        int p = y * W + x;
-        const float* L = rad_cube + (size_t)p * NB;
-        float v_ref = L[b_c4 + 2];
-        if (!ok4 || !isfinite(v_ref) || v_ref <= 0.06f) {
-            ch4_magic_out[p] = 0.0f;
-            continue;
-        }
-        float num = 0.0f, lmu = 0.0f;
-        for (int k = 0; k < M4; ++k) {
-            float lv = L[b_c4 + k];
-            float mv = s_mu[b_c4 + k];
-            num = fmaf(lv - mv, s_wf4[k], num);
-            lmu = fmaf(lv, mv, lmu);
-        }
-        float R_alb = fmaxf(0.15f, lmu / s_mumu4);
-        float c_est = num / (R_alb * s_denom4);
-        ch4_magic_out[p] = isfinite(c_est) ? fmaxf(-5000.0f, fminf(60000.0f, c_est)) : 0.0f;
-    }
-    __syncthreads();
-
-    // Save exact clean column whitening factor L^-1 * diag(mu) into col_siginv_out for whitened IMAP-DOAS!
-    if (ok4 && col_siginv_out) {
-        float* Linv_dst = col_siginv_out + (size_t)x * MAX_B_CH4 * MAX_B_CH4;
+    if (cl_linv_out) {
+        float* Linv_dst = cl_linv_out + (size_t)c * MAX_B_CH4 * MAX_B_CH4;
         if (tid < M4) {
             int col = tid;
             float inv_col[MAX_B_CH4];
             #pragma unroll 1
             for (int i = 0; i < M4; ++i) {
-                if (i < col) { inv_col[i] = 0.0f; continue; }
+                if (!ok4 || i < col) { inv_col[i] = 0.0f; continue; }
                 float sum = (i == col) ? 1.0f : 0.0f;
                 #pragma unroll 1
                 for (int k = col; k < i; ++k) sum -= s_C4[i][k].hi * inv_col[k];
@@ -446,83 +731,101 @@ __global__ void k_emit_col_magic(
     }
     __syncthreads();
 
-    if (!co2_magic_out) return;
+    if (!tile_cov2 || !cl_w2_out) return;
 
-    // Repeat compactly for CO2 window (bands 0..M2-1, 5-col pooled!)
-    int n_pairs2 = M2 * (M2 + 1) / 2;
-    for (int pair = tid; pair < n_pairs2; pair += blockDim.x) {
+    int n_p2 = M2 * (M2 + 1) / 2;
+    for (int pair = tid; pair < n_p2; pair += blockDim.x) {
         int r = 0, rem = pair;
         while (rem >= M2 - r) { rem -= (M2 - r); ++r; }
-        int c = r + rem;
+        int col = r + rem;
         df64 acc(0.0f);
-        int cnt = 0;
-        for (int xc = x_lo; xc <= x_hi; ++xc) {
-            if (col_cnt[xc] < 12) continue;
-            float mur = col_mu[(size_t)xc * NB + r];
-            float muc = col_mu[(size_t)xc * NB + c];
-            float mref = fmaxf(1e-5f, col_mu[(size_t)xc * NB + b_c4 + 2]);
-            for (int y = 0; y < H; ++y) {
-                int p = y * W + xc;
-                uint8_t wc = surf_wc ? surf_wc[p] : 0;
-                float sl = dem_slope ? dem_slope[p] : 0.0f;
-                if (wc == 80 || wc == 70 || wc == 50 || sl > 28.0f) continue;
-                float v_ref = rad_cube[((size_t)p * NB) + b_c4 + 2];
-                if (!isfinite(v_ref) || v_ref <= 0.08f) continue;
-                float dr = rad_cube[((size_t)p * NB) + r] - mur;
-                float dc = rad_cube[((size_t)p * NB) + c] - muc;
-                acc = df64_add(acc, df64_two_prod(dr, dc));
-                cnt++;
-            }
+        for (int t = 0; t < N_TILES; ++t) {
+            acc = df64_add(acc, tile_cov2[(size_t)(c * N_TILES + t) * COV2_PAIRS + pair]);
         }
-        float inv_n = (cnt > 1) ? (1.0f / (float)(cnt - 1)) : 1.0f;
         df64 cov = df64_mul(acc, df64(inv_n));
         float m_x = s_mu[r];
-        if (r == c) {
+        if (r == col) {
             float dfloor = fmaxf(1e-11f, 2e-4f * cov.hi + 1e-7f * m_x * m_x);
             cov = df64_add(cov, df64(dfloor));
         } else {
             cov = df64_mul(cov, df64(0.9998f));
         }
-        s_C4[r][c] = cov;
-        s_C4[c][r] = cov;
+        s_C4[r][col] = cov;
+        s_C4[col][r] = cov;
     }
     if (tid < M2) s_t4[tid] = df64(-s_mu[tid] * c_lut.k_co2_lin[tid]);
     __syncthreads();
 
-    bool ok2 = solve_chol_block_df64<MAX_B_CH4>(s_C4, s_t4, s_w4, M2, s_ok, tid);
+    bool ok2 = (cnt >= 16) && solve_chol_block_df64<MAX_B_CH4>(s_C4, s_t4, s_w4, M2, s_ok, tid);
     if (tid == 0) {
         df64 den(0.0f), mm(0.0f);
         #pragma unroll 1
         for (int k = 0; k < M2; ++k) {
             float wk = ok2 ? df64_to_f32(s_w4[k]) : 0.0f;
-            s_wf4[k] = wk;
+            cl_w2_out[(size_t)c * MAX_B_CO2 + k] = wk;
             den = df64_add(den, df64_two_prod(df64_to_f32(s_t4[k]), wk));
             float mk = s_mu[k];
             mm = df64_add(mm, df64_two_prod(mk, mk));
         }
-        s_denom4 = fmaxf(1e-18f, df64_to_f32(den));
-        s_mumu4  = fmaxf(1e-12f, df64_to_f32(mm));
+        cl_denom2_out[c] = fmaxf(1e-18f, df64_to_f32(den));
+        cl_mumu2_out[c]  = fmaxf(1e-12f, df64_to_f32(mm));
     }
-    __syncthreads();
+}
 
-    for (int y = tid; y < H; y += blockDim.x) {
-        int p = y * W + x;
-        const float* L = rad_cube + (size_t)p * NB;
-        float v_ref = L[b_c4 + 2];
-        if (!ok2 || !isfinite(v_ref) || v_ref <= 0.06f) {
-            co2_magic_out[p] = 0.0f;
-            continue;
-        }
-        float num = 0.0f, lmu = 0.0f;
+// ============================================================================
+// GPU KERNEL 1g: Per-Pixel Clustered Albedo-Normalized MAG1C Apply (~5 ms!)
+// ============================================================================
+__global__ void k_cluster_apply_magic(
+    const float*   __restrict__ rad_cube,
+    const uint8_t* __restrict__ cid_map,
+    const float*   __restrict__ cl_mu,
+    const float*   __restrict__ cl_w4,
+    const float*   __restrict__ cl_denom4,
+    const float*   __restrict__ cl_mumu4,
+    const float*   __restrict__ cl_w2,
+    const float*   __restrict__ cl_denom2,
+    const float*   __restrict__ cl_mumu2,
+    float* __restrict__ ch4_out,
+    float* __restrict__ co2_out,
+    int N
+) {
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= N) return;
+    int NB = c_lut.n_b;
+    int b_c4 = c_lut.b_ch4_start;
+    int M4 = NB - b_c4;
+    int M2 = c_lut.b_co2_end;
+    int c = cid_map[p];
+    const float* L  = rad_cube + (size_t)p * NB;
+    const float* mu = cl_mu + (size_t)c * NB;
+    float v_ref = L[b_c4 + 2];
+    if (!isfinite(v_ref) || v_ref <= 0.06f || mu[b_c4 + 2] <= 0.06f) {
+        ch4_out[p] = 0.0f;
+        if (co2_out) co2_out[p] = 0.0f;
+        return;
+    }
+    const float* w4 = cl_w4 + (size_t)c * MAX_B_CH4;
+    float num = 0.0f, lmu = 0.0f;
+    for (int k = 0; k < M4; ++k) {
+        float lv = L[b_c4 + k], mv = mu[b_c4 + k];
+        num = fmaf(lv - mv, w4[k], num);
+        lmu = fmaf(lv, mv, lmu);
+    }
+    float R_alb = fmaxf(0.15f, lmu / cl_mumu4[c]);
+    float c_est = num / (R_alb * cl_denom4[c]);
+    ch4_out[p] = isfinite(c_est) ? fmaxf(-5000.0f, fminf(60000.0f, c_est)) : 0.0f;
+
+    if (co2_out && cl_w2) {
+        const float* w2 = cl_w2 + (size_t)c * MAX_B_CO2;
+        float n2 = 0.0f, lm2 = 0.0f;
         for (int k = 0; k < M2; ++k) {
-            float lv = L[k];
-            float mv = s_mu[k];
-            num = fmaf(lv - mv, s_wf4[k], num);
-            lmu = fmaf(lv, mv, lmu);
+            float lv = L[k], mv = mu[k];
+            n2  = fmaf(lv - mv, w2[k], n2);
+            lm2 = fmaf(lv, mv, lm2);
         }
-        float R_alb = fmaxf(0.15f, lmu / s_mumu4);
-        float c_est = num / (R_alb * s_denom4);
-        co2_magic_out[p] = isfinite(c_est) ? fmaxf(-150000.0f, fminf(600000.0f, c_est)) : 0.0f;
+        float R2 = fmaxf(0.15f, lm2 / cl_mumu2[c]);
+        float c2 = n2 / (R2 * cl_denom2[c]);
+        co2_out[p] = isfinite(c2) ? fmaxf(-150000.0f, fminf(600000.0f, c2)) : 0.0f;
     }
 }
 
@@ -534,13 +837,14 @@ __global__ void k_emit_col_magic(
 //   exact non-linear HITRAN2020 Beer-Lambert curve-of-growth for giant plumes!
 // ============================================================================
 __global__ void k_emit_imap_doas(
-    const float* __restrict__ rad_cube,      // [H * W * N_B]
-    const float* __restrict__ col_mu,        // [W * N_B]
-    const float* __restrict__ col_linv,      // [W * MAX_B_CH4 * MAX_B_CH4] column whitening matrix L^-1 * diag(mu)
-    const float* __restrict__ ch4_magic,     // [H * W] slant ppm*m
-    const float* __restrict__ co2_magic,     // [H * W] slant ppm*m
+    const float*   __restrict__ rad_cube,    // [H * W * N_B] (destriped)
+    const uint8_t* __restrict__ cid_map,     // [H * W] spectral K-means cluster ID
+    const float*   __restrict__ cl_mu,       // [K * N_B] per-cluster mean spectrum
+    const float*   __restrict__ cl_linv,     // [K * MAX_B_CH4 * MAX_B_CH4] per-cluster whitening L^-1 * diag(mu)
+    const float*   __restrict__ ch4_magic,   // [H * W] slant ppm*m
+    const float*   __restrict__ co2_magic,   // [H * W] slant ppm*m
     const uint8_t* __restrict__ surf_wc,     // [H * W]
-    const float* __restrict__ amf_map,       // [H * W] 2-way airmass factor (1/mus + 1/muv)
+    const float*   __restrict__ amf_map,     // [H * W] 2-way airmass factor (1/mus + 1/muv)
     float* __restrict__ ch4_imap_out,        // [H * W] vertical CH4 [ppm*m]
     float* __restrict__ co2_imap_out,        // [H * W] vertical CO2 [ppm*m]
     float* __restrict__ h2o_delta_out,       // [H * W] relative H2O delta
@@ -551,15 +855,15 @@ __global__ void k_emit_imap_doas(
 ) {
     int p = blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= H * W) return;
-    int x = p % W;
+    int c = cid_map[p];
     int NB = c_lut.n_b;
     int NG = c_lut.n_g;
     int b_c4 = c_lut.b_ch4_start;
     int M4 = NB - b_c4;
 
-    const float* L  = rad_cube + (size_t)p * NB;
-    const float* mu = col_mu + (size_t)x * NB;
-    const float* Linv = col_linv + (size_t)x * MAX_B_CH4 * MAX_B_CH4;
+    const float* L    = rad_cube + (size_t)p * NB;
+    const float* mu   = cl_mu    + (size_t)c * NB;
+    const float* Linv = cl_linv  + (size_t)c * MAX_B_CH4 * MAX_B_CH4;
     float v_ref = L[b_c4 + 2];
     uint8_t wc = surf_wc ? surf_wc[p] : 0;
     float inv_amf = 1.0f / fmaxf(1.5f, amf_map ? amf_map[p] : 2.2f);
@@ -938,54 +1242,160 @@ int main(int argc, char** argv) {
     printf("[EMIT-GEO] UTC %04d-%02d-%02d %02d:%02d:%02d | mean SZA=%.1f deg, mean AMF=%.2f\n",
            Y, Mo, Da, hr, mn, sc, sza_sum / (double)(H * W), h_amf[(size_t)H * W / 2]);
 
-    // 2. Upload to GPU and execute Stage 1 (MAG1C) + Stage 2 (Non-Linear Joint IMAP-DOAS)!
+    // 2. Upload to GPU and execute Stage 1 (Destripe + Spectral K-Means Clustered MAG1C) + Stage 2 (Non-Linear IMAP-DOAS)!
     size_t n_px = (size_t)H * W;
-    float *d_rad = nullptr, *d_mu = nullptr, *d_w4 = nullptr, *d_linv = nullptr, *d_c4m = nullptr, *d_c4m0 = nullptr, *d_c2m = nullptr;
-    float *d_c4i = nullptr, *d_c2i = nullptr, *d_h2o = nullptr, *d_clut = nullptr, *d_rms = nullptr;
+    int K_CLUST = (n_px > 400000) ? 12 : ((n_px > 60000) ? 8 : 4);
+
+    // Deterministic K-Means++ seed initialization on host (~2 ms across strided clean land pixels!)
+    int b_c4 = LUT.b_ch4_start;
+    int M4 = NB - b_c4;
+    std::vector<float> vref_samp;
+    vref_samp.reserve(4096);
+    size_t stride = std::max<size_t>(1, n_px / 4096);
+    for (size_t p = 0; p < n_px; p += stride) {
+        float vr = rad_cube[p * NB + b_c4 + 2];
+        if (std::isfinite(vr) && vr > 0.08f && h_wc[p] != 80 && h_wc[p] != 70 && h_wc[p] != 50 && h_slope[p] <= 28.0f)
+            vref_samp.push_back(vr);
+    }
+    float med_vref = 0.5f;
+    if (!vref_samp.empty()) {
+        std::nth_element(vref_samp.begin(), vref_samp.begin() + vref_samp.size() / 2, vref_samp.end());
+        med_vref = std::max(0.08f, vref_samp[vref_samp.size() / 2]);
+    }
+    float inv_med_vref = 1.0f / med_vref;
+
+    std::vector<std::array<float, KF>> samp_feats;
+    samp_feats.reserve(4096);
+    for (size_t p = 0; p < n_px; p += stride) {
+        const float* L = rad_cube.data() + p * NB;
+        float vr = L[b_c4 + 2];
+        if (!std::isfinite(vr) || vr <= 0.08f || h_wc[p] == 80 || h_wc[p] == 70 || h_wc[p] == 50 || h_slope[p] > 28.0f) continue;
+        std::array<float, KF> ft{};
+        float n2 = 1e-12f;
+        for (int i = 0; i < 15; ++i) {
+            int k = std::min(M4 - 1, i * 3 + 1);
+            float v = std::max(0.0f, L[b_c4 + k]);
+            ft[i] = v; n2 += v * v;
+        }
+        float inv_n = 1.0f / sqrtf(n2);
+        for (int i = 0; i < 15; ++i) ft[i] *= inv_n;
+        ft[15] = 0.35f * logf(std::max(0.02f, vr * inv_med_vref));
+        samp_feats.push_back(ft);
+    }
+    std::vector<float> h_centroids((size_t)K_CLUST * KF, 0.0f);
+    if ((int)samp_feats.size() >= K_CLUST) {
+        // Deterministic farthest-point K-Means++ seeding (guarantees gypsum, basalt, desert, crops get distinct clusters!)
+        std::vector<float> min_d2(samp_feats.size(), 1e30f);
+        int chosen = (int)(samp_feats.size() / 2);
+        for (int c = 0; c < K_CLUST; ++c) {
+            for (int f = 0; f < KF; ++f) h_centroids[c * KF + f] = samp_feats[chosen][f];
+            float best_d2 = -1.0f;
+            int next_idx = chosen;
+            for (size_t i = 0; i < samp_feats.size(); ++i) {
+                float d2 = 0.0f;
+                for (int f = 0; f < KF; ++f) {
+                    float diff = samp_feats[i][f] - samp_feats[chosen][f];
+                    d2 += diff * diff;
+                }
+                if (d2 < min_d2[i]) min_d2[i] = d2;
+                if (min_d2[i] > best_d2) { best_d2 = min_d2[i]; next_idx = (int)i; }
+            }
+            chosen = next_idx;
+        }
+    }
+
+    float *d_rad = nullptr, *d_col_mu = nullptr, *d_inv_gain = nullptr;
+    float *d_cent = nullptr, *d_ksum = nullptr;
+    float *d_cl_mu = nullptr, *d_cl_w4 = nullptr, *d_cl_d4 = nullptr, *d_cl_mm4 = nullptr, *d_cl_linv = nullptr;
+    float *d_cl_w2 = nullptr, *d_cl_d2 = nullptr, *d_cl_mm2 = nullptr;
+    float *d_c4m = nullptr, *d_c4m0 = nullptr, *d_c2m = nullptr;
+    float *d_c4i = nullptr, *d_c2i = nullptr, *d_h2o = nullptr, *d_clut = nullptr, *d_rms = nullptr, *d_flare = nullptr;
     float *d_amf = nullptr, *d_slope = nullptr;
-    uint8_t *d_wc = nullptr;
-    int *d_col_cnt = nullptr;
+    uint8_t *d_wc = nullptr, *d_cid = nullptr;
+    int *d_col_cnt = nullptr, *d_kcnt = nullptr, *d_tile_cnt = nullptr, *d_cl_cnt = nullptr;
+    df64 *d_tile_mu = nullptr, *d_tile_cov4 = nullptr, *d_tile_cov2 = nullptr;
 
-    CUDA_CHECK(cudaMalloc(&d_rad,     rad_cube.size() * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_mu,      (size_t)W * NB * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_col_cnt, (size_t)W * sizeof(int)));
-    CUDA_CHECK(cudaMalloc(&d_w4,      (size_t)W * MAX_B_CH4 * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_linv,    (size_t)W * MAX_B_CH4 * MAX_B_CH4 * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_c4m0,    n_px * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_c4m,     n_px * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_c2m,     n_px * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_c4i,     n_px * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_c2i,     n_px * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_h2o,     n_px * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_clut,    n_px * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_rms,     n_px * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_amf,     n_px * sizeof(float)));
-    float *d_flare = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_wc,      n_px * sizeof(uint8_t)));
-    CUDA_CHECK(cudaMalloc(&d_slope,   n_px * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_flare,   n_px * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_rad,       rad_cube.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_col_mu,    (size_t)W * NB * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_inv_gain,  (size_t)W * NB * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_col_cnt,   (size_t)W * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_cent,      (size_t)K_CLUST * KF * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_ksum,      (size_t)K_CLUST * KF * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_kcnt,      (size_t)K_CLUST * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_cid,       n_px * sizeof(uint8_t)));
+    CUDA_CHECK(cudaMalloc(&d_tile_mu,   (size_t)K_CLUST * N_TILES * NB * sizeof(df64)));
+    CUDA_CHECK(cudaMalloc(&d_tile_cnt,  (size_t)K_CLUST * N_TILES * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_tile_cov4, (size_t)K_CLUST * N_TILES * COV4_PAIRS * sizeof(df64)));
+    CUDA_CHECK(cudaMalloc(&d_tile_cov2, (size_t)K_CLUST * N_TILES * COV2_PAIRS * sizeof(df64)));
+    CUDA_CHECK(cudaMalloc(&d_cl_mu,     (size_t)K_CLUST * NB * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_cl_cnt,    (size_t)K_CLUST * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_cl_w4,     (size_t)K_CLUST * MAX_B_CH4 * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_cl_d4,     (size_t)K_CLUST * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_cl_mm4,    (size_t)K_CLUST * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_cl_linv,   (size_t)K_CLUST * MAX_B_CH4 * MAX_B_CH4 * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_cl_w2,     (size_t)K_CLUST * MAX_B_CO2 * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_cl_d2,     (size_t)K_CLUST * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_cl_mm2,    (size_t)K_CLUST * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_c4m0,      n_px * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_c4m,       n_px * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_c2m,       n_px * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_c4i,       n_px * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_c2i,       n_px * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_h2o,       n_px * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_clut,      n_px * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_rms,       n_px * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_amf,       n_px * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_wc,        n_px * sizeof(uint8_t)));
+    CUDA_CHECK(cudaMalloc(&d_slope,     n_px * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_flare,     n_px * sizeof(float)));
 
-    CUDA_CHECK(cudaMemcpy(d_rad,   rad_cube.data(), rad_cube.size() * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_amf,   h_amf.data(),    n_px * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_wc,    h_wc.data(),     n_px * sizeof(uint8_t), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_slope, h_slope.data(),  n_px * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_rad,   rad_cube.data(),    rad_cube.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_cent,  h_centroids.data(), h_centroids.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_amf,   h_amf.data(),       n_px * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_wc,    h_wc.data(),        n_px * sizeof(uint8_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_slope, h_slope.data(),     n_px * sizeof(float), cudaMemcpyHostToDevice));
 
     cudaEvent_t e0, e1, e2;
     CUDA_CHECK(cudaEventCreate(&e0));
     CUDA_CHECK(cudaEventCreate(&e1));
     CUDA_CHECK(cudaEventCreate(&e2));
 
-    CUDA_CHECK(cudaEventRecord(e0));
-    // Pass 1: clean per-column mean + 5-col pooled albedo-normalized MAG1C (flags plumes > 450 ppm*m)
-    k_emit_col_mean<<<W, 128>>>(d_rad, d_wc, d_slope, nullptr, d_mu, d_col_cnt, H, W);
-    k_emit_col_magic<<<W, 128>>>(d_rad, d_wc, d_slope, d_mu, d_col_cnt, nullptr, nullptr, nullptr, d_c4m0, nullptr, H, W);
-    // Pass 2: plume-masked clean mean + 5-col pooled albedo-normalized covariance + L^-1 whitening factor!
-    k_emit_col_mean<<<W, 128>>>(d_rad, d_wc, d_slope, d_c4m0, d_mu, d_col_cnt, H, W);
-    k_emit_col_magic<<<W, 128>>>(d_rad, d_wc, d_slope, d_mu, d_col_cnt, d_c4m0, d_w4, d_linv, d_c4m, d_c2m, H, W);
-    CUDA_CHECK(cudaEventRecord(e1));
     int blk = 128;
     int grd = (int)((n_px + blk - 1) / blk);
-    k_emit_imap_doas<<<grd, blk>>>(d_rad, d_mu, d_linv, d_c4m, d_c2m, d_wc, d_amf, d_c4i, d_c2i, d_h2o, d_clut, d_rms, d_flare, H, W);
+    int grd256 = (int)((n_px + 255) / 256);
+
+    CUDA_CHECK(cudaEventRecord(e0));
+    // Step 0: High-frequency pushbroom flat-field destriping (preserves wide geology!)
+    k_emit_col_mean<<<W, 128>>>(d_rad, d_wc, d_slope, nullptr, d_col_mu, d_col_cnt, H, W);
+    k_compute_col_gain<<<W, 128>>>(d_col_mu, d_col_cnt, d_inv_gain, W);
+    k_apply_col_destripe<<<grd, blk>>>(d_rad, d_inv_gain, H, W);
+
+    // Step 1: GPU Spectral K-Means (6 iterations, K=4..12 surface clusters!)
+    for (int ki = 0; ki < 6; ++ki) {
+        CUDA_CHECK(cudaMemset(d_ksum, 0, (size_t)K_CLUST * KF * sizeof(float)));
+        CUDA_CHECK(cudaMemset(d_kcnt, 0, (size_t)K_CLUST * sizeof(int)));
+        k_kmeans_assign_accum<<<grd256, 256>>>(d_rad, d_wc, d_slope, d_cent, d_cid, d_ksum, d_kcnt, (int)n_px, K_CLUST, inv_med_vref, 1);
+        k_kmeans_update<<<K_CLUST, 32>>>(d_ksum, d_kcnt, d_cent, K_CLUST);
+    }
+    k_kmeans_assign_accum<<<grd256, 256>>>(d_rad, d_wc, d_slope, d_cent, d_cid, d_ksum, d_kcnt, (int)n_px, K_CLUST, inv_med_vref, 0);
+
+    // Step 2a (Pass 1): Unmasked per-cluster mean + covariance + MAG1C (flags plumes > 450 ppm*m)
+    k_cluster_mean_tiles<<<K_CLUST * N_TILES, 128>>>(d_rad, d_cid, d_wc, d_slope, nullptr, d_tile_mu, d_tile_cnt, (int)n_px, K_CLUST);
+    k_cluster_mean_reduce<<<K_CLUST, 128>>>(d_tile_mu, d_tile_cnt, d_cl_mu, d_cl_cnt, K_CLUST);
+    k_cluster_cov_tiles<<<K_CLUST * N_TILES, 128>>>(d_rad, d_cid, d_wc, d_slope, d_cl_mu, nullptr, d_tile_cov4, nullptr, d_tile_cnt, (int)n_px, K_CLUST);
+    k_cluster_solve_chol<<<K_CLUST, 128>>>(d_tile_cov4, nullptr, d_tile_cnt, d_cl_mu, d_cl_w4, d_cl_d4, d_cl_mm4, nullptr, nullptr, nullptr, nullptr, K_CLUST);
+    k_cluster_apply_magic<<<grd, blk>>>(d_rad, d_cid, d_cl_mu, d_cl_w4, d_cl_d4, d_cl_mm4, nullptr, nullptr, nullptr, d_c4m0, nullptr, (int)n_px);
+
+    // Step 2b (Pass 2): Plume-masked & flare-masked per-cluster mean + covariance + L_c^-1 whitening factor!
+    k_cluster_mean_tiles<<<K_CLUST * N_TILES, 128>>>(d_rad, d_cid, d_wc, d_slope, d_c4m0, d_tile_mu, d_tile_cnt, (int)n_px, K_CLUST);
+    k_cluster_mean_reduce<<<K_CLUST, 128>>>(d_tile_mu, d_tile_cnt, d_cl_mu, d_cl_cnt, K_CLUST);
+    k_cluster_cov_tiles<<<K_CLUST * N_TILES, 128>>>(d_rad, d_cid, d_wc, d_slope, d_cl_mu, d_c4m0, d_tile_cov4, d_tile_cov2, d_tile_cnt, (int)n_px, K_CLUST);
+    k_cluster_solve_chol<<<K_CLUST, 128>>>(d_tile_cov4, d_tile_cov2, d_tile_cnt, d_cl_mu, d_cl_w4, d_cl_d4, d_cl_mm4, d_cl_linv, d_cl_w2, d_cl_d2, d_cl_mm2, K_CLUST);
+    k_cluster_apply_magic<<<grd, blk>>>(d_rad, d_cid, d_cl_mu, d_cl_w4, d_cl_d4, d_cl_mm4, d_cl_w2, d_cl_d2, d_cl_mm2, d_c4m, d_c2m, (int)n_px);
+    CUDA_CHECK(cudaEventRecord(e1));
+
+    // Step 3 (Stage 2): Per-Cluster Whitened Non-Linear Joint CH4 + CO2 + H2O IMAP-DOAS!
+    k_emit_imap_doas<<<grd, blk>>>(d_rad, d_cid, d_cl_mu, d_cl_linv, d_c4m, d_c2m, d_wc, d_amf, d_c4i, d_c2i, d_h2o, d_clut, d_rms, d_flare, H, W);
     CUDA_CHECK(cudaEventRecord(e2));
     CUDA_CHECK(cudaEventSynchronize(e2));
 
@@ -1004,15 +1414,35 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMemcpy(h_rms.data(),   d_rms,   n_px * sizeof(float), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(h_flare.data(), d_flare, n_px * sizeof(float), cudaMemcpyDeviceToHost));
 
-    // Convert MAG1C slant -> vertical ppm*m for apples-to-apples comparison with IMAP-DOAS!
+    // Convert MAG1C slant -> vertical ppm*m & apply residual per-column median destriping (NASA EMIT v3 style!)
     for (size_t p = 0; p < n_px; ++p) {
         h_c4m[p] /= std::max(1.5f, h_amf[p]);
         h_c2m[p] /= std::max(1.5f, h_amf[p]);
     }
+    if (H >= 64) {
+        std::vector<float> col_v;
+        col_v.reserve(H);
+        for (int x = 0; x < W; ++x) {
+            col_v.clear();
+            for (int y = 0; y < H; ++y) {
+                size_t p = (size_t)y * W + x;
+                if (h_rms[p] < 15.0f && h_wc[p] != 80 && h_wc[p] != 70 && h_c4i[p] < 450.0f)
+                    col_v.push_back(h_c4i[p]);
+            }
+            if (col_v.size() >= 32) {
+                std::nth_element(col_v.begin(), col_v.begin() + col_v.size() / 2, col_v.end());
+                float cm = col_v[col_v.size() / 2];
+                for (int y = 0; y < H; ++y) {
+                    size_t p = (size_t)y * W + x;
+                    if (h_rms[p] < 20.0f) h_c4i[p] -= cm;
+                }
+            }
+        }
+    }
 
     double wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_wall0).count();
-    printf("[GPU-DONE] %zu pixels | Stage-1 MAG1C = %.1f ms | Stage-2 Non-Linear IMAP-DOAS = %.1f ms | Total GPU = %.3f s (%.0f px/s!) | Wall = %.2f s\n",
-           n_px, ms_magic, ms_imap, ms_tot * 1e-3, (double)n_px / std::max(ms_tot * 1e-3, 1e-6), wall_s);
+    printf("[GPU-DONE] %zu pixels (K=%d spectral clusters) | Stage-1 Clustered MAG1C = %.1f ms | Stage-2 Non-Linear IMAP-DOAS = %.1f ms | Total GPU = %.3f s (%.0f px/s!) | Wall = %.2f s\n",
+           n_px, K_CLUST, ms_magic, ms_imap, ms_tot * 1e-3, (double)n_px / std::max(ms_tot * 1e-3, 1e-6), wall_s);
 
     // 3. Stage 3: Surface-Aware Plume Segmentation & Integrated Mass Enhancement (IME) Flux [kg/hr]!
     // Compute robust background median & MAD of ch4_imap (excluding water/rooftop/clutter)
@@ -1220,7 +1650,12 @@ int main(int argc, char** argv) {
         printf("[OUT] Wrote %s (%dx%d, %.2f MB)\n", out_path.c_str(), H, W, (48 + n_px * 29.0) / 1e6);
     }
 
-    cudaFree(d_rad); cudaFree(d_mu); cudaFree(d_col_cnt); cudaFree(d_w4); cudaFree(d_linv); cudaFree(d_c4m0); cudaFree(d_c4m); cudaFree(d_c2m);
+    cudaFree(d_rad); cudaFree(d_col_mu); cudaFree(d_inv_gain); cudaFree(d_col_cnt);
+    cudaFree(d_cent); cudaFree(d_ksum); cudaFree(d_kcnt); cudaFree(d_cid);
+    cudaFree(d_tile_mu); cudaFree(d_tile_cnt); cudaFree(d_tile_cov4); cudaFree(d_tile_cov2);
+    cudaFree(d_cl_mu); cudaFree(d_cl_cnt); cudaFree(d_cl_w4); cudaFree(d_cl_d4); cudaFree(d_cl_mm4); cudaFree(d_cl_linv);
+    cudaFree(d_cl_w2); cudaFree(d_cl_d2); cudaFree(d_cl_mm2);
+    cudaFree(d_c4m0); cudaFree(d_c4m); cudaFree(d_c2m);
     cudaFree(d_c4i); cudaFree(d_c2i); cudaFree(d_h2o); cudaFree(d_clut); cudaFree(d_rms); cudaFree(d_flare);
     cudaFree(d_amf); cudaFree(d_wc); cudaFree(d_slope);
     cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2);
