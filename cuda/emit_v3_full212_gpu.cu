@@ -1116,7 +1116,7 @@ struct SurfaceCtxGrid {
 };
 
 int main(int argc, char** argv) {
-    std::string rad_url, lut_path = "cache/emit_full212_lut.bin", surf_path;
+    std::string rad_url, lut_path = "cache/emit_full212_lut.bin", surf_path, spectf_mask_path;
     std::string out_path = "out/emit_v3.plumeout", plumes_json_path, geotiff_prefix;
     float wind_u10 = 4.0f, wind_to_deg = -1.0f, ps_hpa = 1013.25f, temp_k = 296.0f, alpha_shrink = 1e-10f, pwv_override = -1.0f;
     double lat_min = -90, lat_max = 90, lon_min = -180, lon_max = 180;
@@ -1128,6 +1128,7 @@ int main(int argc, char** argv) {
         if (a == "--rad") rad_url = next();
         else if (a == "--lut") lut_path = next();
         else if (a == "--surface-ctx") surf_path = next();
+        else if (a == "--spectf-mask") spectf_mask_path = next();
         else if (a == "--out") out_path = next();
         else if (a == "--plumes-json") plumes_json_path = next();
         else if (a == "--geotiff-prefix") geotiff_prefix = next();
@@ -1343,6 +1344,38 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Optional external spectf-gpu 7-band cloud/cirrus/water mask (.maskbin, exact NASA L2A_MASK parity!)
+    std::vector<uint8_t> stf_cloud, stf_cirrus, stf_water;
+    bool has_stf_mask = false;
+    if (!spectf_mask_path.empty()) {
+        FILE* fm = fopen(spectf_mask_path.c_str(), "rb");
+        if (fm) {
+            uint32_t mh[8] = {0}; float mm[4] = {0};
+            if (fread(mh, 4, 8, fm) == 8 && fread(mm, 4, 4, fm) == 4 && mh[0] == 0x4D534B37u && (int)mh[2] == H_full && (int)mh[3] == W_full) {
+                size_t nf = (size_t)H_full * W_full;
+                std::vector<uint8_t> b0(nf), b1(nf), b2(nf), b3(nf), b5(nf);
+                std::vector<float> b4(nf);
+                if (fread(b0.data(), 1, nf, fm) == nf && fread(b1.data(), 1, nf, fm) == nf &&
+                    fread(b2.data(), 1, nf, fm) == nf && fread(b3.data(), 1, nf, fm) == nf &&
+                    fread(b4.data(), 4, nf, fm) == nf && fread(b5.data(), 1, nf, fm) == nf) {
+                    stf_cloud.resize(n_px); stf_cirrus.resize(n_px); stf_water.resize(n_px);
+                    for (int y = 0; y < H; ++y)
+                        for (int x = 0; x < W; ++x) {
+                            size_t pf = (size_t)(y0 + y) * W_full + (x0 + x);
+                            size_t p  = (size_t)y * W + x;
+                            stf_cloud[p]  = b5[pf]; // SpecTf Cloud Flag (>0.51)
+                            stf_cirrus[p] = b1[pf]; // 1.38um Cirrus Flag
+                            stf_water[p]  = b2[pf]; // 1.00um Water Flag
+                        }
+                    has_stf_mask = true;
+                    printf("[SPECTF-MASK] Loaded %s (%dx%d exact NASA SpecTf + 1.38um Cirrus + 1.0um Water!)\n",
+                           spectf_mask_path.c_str(), H_full, W_full);
+                }
+            }
+            fclose(fm);
+        }
+    }
+
     int n_cloud = 0, n_water = 0, n_good_tot = 0;
     std::vector<float> cibr_samples;
     cibr_samples.reserve(n_px / 8);
@@ -1361,13 +1394,13 @@ int main(int argc, char** argv) {
             float r1650 = L[b1650] * k_rho / mLUT.e0[b1650];
             float r2200 = L[b2200] * k_rho / mLUT.e0[b2200];
 
-            // Live spectral cloud mask (flat bright white across blue/green/NIR/SWIR; avoids bright tan gypsum!)
-            bool is_cloud = (r507 > 0.48f && r560 > 0.48f && r865 > 0.45f && (r507 / std::max(r2200, 0.05f)) > 0.90f);
-            // Live surface water mask (dark SWIR or positive NDWI+dark SWIR; catches live coastlines AND receding Caspian!)
+            bool is_cloud = has_stf_mask
+                ? (stf_cloud[p] != 0 || stf_cirrus[p] != 0)
+                : (r507 > 0.48f && r560 > 0.48f && r865 > 0.45f && (r507 / std::max(r2200, 0.05f)) > 0.90f);
             float ndwi = (r560 - r865) / std::max(r560 + r865, 1e-4f);
-            bool is_water = (r1650 < 0.045f && r2200 < 0.035f) ||
-                            (ndwi > 0.12f && r1650 < 0.09f) ||
-                            (h_wc[p] == 80 && r1650 < 0.11f);
+            bool is_water = has_stf_mask
+                ? (stf_water[p] != 0 || (r1650 < 0.045f && r2200 < 0.035f))
+                : ((r1650 < 0.045f && r2200 < 0.035f) || (ndwi > 0.12f && r1650 < 0.09f) || (h_wc[p] == 80 && r1650 < 0.11f));
             if (is_cloud) { n_cloud++; h_good_col[pc] = 0u; continue; }
             if (is_water) { n_water++; h_good_col[pc] = 0u; continue; }
 
