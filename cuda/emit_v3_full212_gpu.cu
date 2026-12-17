@@ -1117,7 +1117,7 @@ struct SurfaceCtxGrid {
 
 int main(int argc, char** argv) {
     std::string rad_url, lut_path = "cache/emit_full212_lut.bin", surf_path, spectf_mask_path;
-    std::string out_path = "out/emit_v3.plumeout", plumes_json_path, geotiff_prefix;
+    std::string out_path = "out/emit_v3.plumeout", plumes_json_path, plumes_geojson_path, geotiff_prefix;
     float wind_u10 = 4.0f, wind_to_deg = -1.0f, ps_hpa = 1013.25f, temp_k = 296.0f, alpha_shrink = 1e-10f, pwv_override = -1.0f;
     double lat_min = -90, lat_max = 90, lon_min = -180, lon_max = 180;
     bool has_bbox = false, spectf_strict = false;
@@ -1132,6 +1132,7 @@ int main(int argc, char** argv) {
         else if (a == "--spectf-strict") spectf_strict = true;
         else if (a == "--out") out_path = next();
         else if (a == "--plumes-json") plumes_json_path = next();
+        else if (a == "--plumes-geojson") plumes_geojson_path = next();
         else if (a == "--geotiff-prefix") geotiff_prefix = next();
         else if (a == "--wind-u10") wind_u10 = (float)atof(next().c_str());
         else if (a == "--wind-to-deg") wind_to_deg = (float)atof(next().c_str());
@@ -1733,6 +1734,27 @@ int main(int argc, char** argv) {
             }
             fprintf(fj, "  ]\n}\n");
             fclose(fj);
+        }
+    }
+
+    // Optional RFC-7946 Standard GeoJSON Export (drag-and-drop into QGIS / geopandas!)
+    if (!plumes_geojson_path.empty()) {
+        FILE* fg = fopen(plumes_geojson_path.c_str(), "w");
+        if (fg) {
+            fprintf(fg, "{\n  \"type\": \"FeatureCollection\",\n  \"name\": \"emit_v3_gpu_ch4_plumes\",\n  \"features\": [\n");
+            size_t ne = std::min<size_t>(plumes.size(), 50);
+            for (size_t i = 0; i < ne; ++i) {
+                const auto& pl = plumes[i];
+                const char* qc = (pl.stf_prob < 0.0f) ? "UNSCREENED" : (pl.stf_prob > 0.51f ? "THIN_CLOUD_SWIR" : "CLEAR");
+                fprintf(fg, "    {\"type\": \"Feature\", \"geometry\": {\"type\": \"Point\", \"coordinates\": [%.6f, %.6f]}, \"properties\": {\"rank\": %zu, \"utc\": \"%04d-%02d-%02dT%02d:%02d:%02dZ\", \"pwv_cm\": %.2f, \"n_px\": %d, \"area_km2\": %.4f, \"peak_imap_ppmm\": %.1f, \"peak_mf_ppmm\": %.1f, \"wind_align\": %.3f, \"q_kghr\": %.1f, \"q_sigma_kghr\": %.1f, \"swir_flare_60m\": %s, \"spectf_cloud_prob\": %.3f, \"qc_status\": \"%s\"}}%s\n",
+                        pl.lon_orig, pl.lat_orig, i + 1, Y, Mo, Da, hr, mn, sc, pwv_scene,
+                        pl.n_px, pl.n_px * 3600.0 / 1e6, pl.pk_imap, pl.pk_mf, pl.wind_align,
+                        pl.q_kghr, pl.q_sig_kghr, pl.flare_near ? "true" : "false", pl.stf_prob, qc,
+                        (i + 1 < ne ? "," : ""));
+            }
+            fprintf(fg, "  ]\n}\n");
+            fclose(fg);
+            printf("[GEOJSON] Wrote RFC-7946 QGIS-ready GeoJSON (%zu plumes): %s\n", ne, plumes_geojson_path.c_str());
         }
     }
 

@@ -9,7 +9,7 @@
 
 Surface-aware native C++/CUDA high-resolution greenhouse-gas (`CH₄` + `CO₂`) plume retrieval and emission-quantification engines for **NASA EMIT (60 m, 285 bands)** and **ESA Sentinel-2 L2A (20 m, SWIR Bands 11 & 12)**. Designed for consumer GPUs (`FP64_OPS = 0` on Turing `sm_75` via Dekker–Knuth `df64`, `compute-sanitizer --tool memcheck` = `0` errors) with **zero-disk HTTP-Range streaming** directly from NASA Earthdata Cloud (`EMIT_L1B_RAD`) and zero-login AWS Element84 Earth Search STAC (`Sentinel-2 L2A`), **Copernicus DEM GLO-30 (30 m)**, **ESA WorldCover 10 m v200**, and direct integration with [`spectf-gpu`](https://github.com/suzuenhasa/spectf-gpu) (`EMIT_L2A_MASK` 7-band GPU cloud/cirrus/water masking).
 
-Machine-readable benchmark tables: [`benchmarks/plume_benchmarks.json`](benchmarks/plume_benchmarks.json) | [`benchmarks/plume_benchmarks.csv`](benchmarks/plume_benchmarks.csv)
+Machine-readable benchmark tables & reproducibility pack: [`VALIDATION_REPORT.md`](VALIDATION_REPORT.md) | [`benchmarks/plume_benchmarks.json`](benchmarks/plume_benchmarks.json) | [`benchmarks/plume_benchmarks.csv`](benchmarks/plume_benchmarks.csv) | [`verify_repro.sh`](verify_repro.sh) | [`Dockerfile`](Dockerfile)
 
 ---
 
@@ -113,6 +113,7 @@ python3 build_emit_full212_lut.py
 | `<prefix>_ch4sens.tif` | EPSG:4326 Float32 GeoTIFF (`~17 MB`) | Per-pixel methane sensitivity |
 | `<out>.plumeout` | Compact binary (`~69 MB`) | Full native-swath cube (`lat, lon, D0, IMAP, CO2, D1, D2, UNCERT, SENS, flare`) |
 | `<out>_plumes.json` | JSON (`~4 KB`) | Ranked detected plumes (`lat_orig, lon_orig, IME Q ± σ_Q, wind_align, swir_flare_60m, spectf_cloud_prob`) |
+| `<out>_plumes.geojson` (`--plumes-geojson`) | RFC-7946 GeoJSON `FeatureCollection` | Drag-and-drop QGIS / `geopandas` plume `Point` layer with `qc_status` (`CLEAR` / `THIN_CLOUD_SWIR`) |
 
 ### 4. Sentinel-2 20 m & Full Attribution Pipeline
 ```bash
