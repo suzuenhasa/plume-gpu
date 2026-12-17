@@ -3,9 +3,8 @@ bin/
 *.o
 *.so
 
-# Large downloaded data, LUT caches & binary retrieval outputs
+# Large downloaded data & binary retrieval outputs (keep small prebuilt HITRAN LUTs in cache/)
 data/
-cache/
 out/
 *.plumeout
 *.s2out
@@ -14,6 +13,8 @@ out/
 *.nc
 *.tif
 *.bin
+!cache/
+!cache/*.bin
 
 # Keep rendered validation figures in assets/
 !assets/

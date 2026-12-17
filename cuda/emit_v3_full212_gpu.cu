@@ -1115,6 +1115,26 @@ struct SurfaceCtxGrid {
     }
 };
 
+static std::string resolve_emit_rad_input(const std::string& in) {
+    if (in.empty()) return in;
+    if (in.rfind("http://", 0) == 0 || in.rfind("https://", 0) == 0 || in.rfind("s3://", 0) == 0) return in;
+    if (FILE* f = fopen(in.c_str(), "rb")) { fclose(f); return in; }
+    for (size_t pos = 0; pos + 15 <= in.size(); ++pos) {
+        if (in[pos] == '2' && in[pos + 1] == '0' && in[pos + 8] == 'T' &&
+            std::isdigit((unsigned char)in[pos + 2]) && std::isdigit((unsigned char)in[pos + 9])) {
+            int Y, M, D, h, m, s;
+            if (sscanf(in.c_str() + pos, "%4d%2d%2dT%2d%2d%2d", &Y, &M, &D, &h, &m, &s) == 6) {
+                char ts[32];
+                snprintf(ts, sizeof(ts), "%04d%02d%02dT%02d%02d%02d", Y, M, D, h, m, s);
+                std::string url = std::string("https://data.lpdaac.earthdatacloud.nasa.gov/lp-prod-protected/EMITL1BRAD.002/EMIT_L1B_RAD_002_") + ts + "/EMIT_L1B_RAD_002_" + ts + ".nc";
+                printf("[RESOLVE] Granule '%s' -> %s\n", in.c_str(), url.c_str());
+                return url;
+            }
+        }
+    }
+    return in;
+}
+
 int main(int argc, char** argv) {
     std::string rad_url, lut_path = "cache/emit_full212_lut.bin", surf_path, spectf_mask_path;
     std::string out_path = "out/emit_v3.plumeout", plumes_json_path, plumes_geojson_path, geotiff_prefix;
@@ -1125,7 +1145,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() { return (i + 1 < argc) ? std::string(argv[++i]) : std::string(); };
-        if (a == "--rad") rad_url = next();
+        if (a == "--rad" || a == "--granule") rad_url = next();
         else if (a == "--lut") lut_path = next();
         else if (a == "--surface-ctx") surf_path = next();
         else if (a == "--spectf-mask") spectf_mask_path = next();
@@ -1143,9 +1163,10 @@ int main(int argc, char** argv) {
         else if (a == "--bbox") { sscanf(next().c_str(), "%lf,%lf,%lf,%lf", &lat_min, &lat_max, &lon_min, &lon_max); has_bbox = true; }
     }
     if (rad_url.empty()) {
-        fprintf(stderr, "Usage: emit-v3-gpu --rad <EMIT_L1B_RAD.nc | https://...> [--lut cache/emit_full212_lut.bin] [--surface-ctx ctx.bin] [--geotiff-prefix out/scene] [--out out.plumeout]\n");
+        fprintf(stderr, "Usage: emit-v3-gpu --granule <EMIT_L1B_RAD_002_YYYYMMDDTHHMMSS | YYYYMMDDTHHMMSS | local.nc | https://...> [--spectf-mask mask.maskbin] [--spectf-strict] [--geotiff-prefix out/scene] [--plumes-geojson out/plumes.geojson] [--out out.plumeout]\n");
         return 1;
     }
+    rad_url = resolve_emit_rad_input(rad_url);
 
     auto t_wall0 = std::chrono::steady_clock::now();
     MultiPwvLUT mLUT;
@@ -1157,7 +1178,12 @@ int main(int argc, char** argv) {
 
     auto t_io0 = std::chrono::steady_clock::now();
     hid_t fid = s5p_s3::open_h5_readonly(rad_url);
-    if (fid < 0) { fprintf(stderr, "[ERR] Cannot open %s\n", rad_url.c_str()); return 1; }
+    if (fid < 0) {
+        fprintf(stderr, "[ERR] Cannot open %s\n", rad_url.c_str());
+        if (rad_url.find("earthdatacloud.nasa.gov") != std::string::npos)
+            fprintf(stderr, "[HINT] Set EARTHDATA_TOKEN=<NASA_Earthdata_Bearer_Token> or save it to ~/.earthdata_token\n");
+        return 1;
+    }
 
     auto rd2d_f64 = [&](const char* p, std::vector<double>& v, int& Hr, int& Wr) {
         hid_t d = H5Dopen2(fid, p, H5P_DEFAULT);

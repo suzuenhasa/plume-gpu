@@ -60,19 +60,21 @@ python3 build_emit_full212_lut.py
 ```
 
 ### 2. Full-Spectrum NASA EMIT v3 Retrieval (`bin/emit-v3-gpu`)
+Accepts **any EMIT granule ID** (`EMIT_L1B_RAD_002_...`, `EMIT_L2B_CH4ENH_003_...`), **bare timestamp** (`20230616T211419`), **full HTTPS URL**, or **local `.nc` file** (prebuilt HITRAN2020 LUTs are already bundled in `cache/` — zero Python required! Set `export EARTHDATA_TOKEN=<token>` or `~/.earthdata_token` for remote NASA Cloud streaming):
 ```bash
-# Step A (optional, recommended on cloudy/coastal scenes): generate exact SpecTf mask (7.05 s GPU)
+# Step A (optional, recommended on cloudy/coastal scenes): generate exact SpecTf mask (7.0 s GPU)
 ../spectf-gpu/bin/spectf-gpu \
   --mode spectf \
-  --rad https://data.lpdaac.earthdatacloud.nasa.gov/lp-prod-protected/EMITL1BRAD.002/EMIT_L1B_RAD_002_20230616T211419/EMIT_L1B_RAD_002_20230616T211419.nc \
+  --granule 20230616T211419 \
   --out ../spectf-gpu/out/permian_20230616_spectf.maskbin
 
-# Step B: Run full 212-band EMIT v3 methane + CO2 + IMAP-DOAS (3.89 s GPU, NASA SWIR-CH4 default!)
+# Step B: Run full 212-band EMIT v3 methane + CO2 + IMAP-DOAS (3.9 s GPU, NASA SWIR-CH4 default!)
 ./bin/emit-v3-gpu \
-  --rad https://data.lpdaac.earthdatacloud.nasa.gov/lp-prod-protected/EMITL1BRAD.002/EMIT_L1B_RAD_002_20230616T211419/EMIT_L1B_RAD_002_20230616T211419.nc \
+  --granule 20230616T211419 \
   --spectf-mask ../spectf-gpu/out/permian_20230616_spectf.maskbin \
   --out out/permian_20230616_swir_qc.plumeout \
   --plumes-json out/permian_20230616_swir_qc_plumes.json \
+  --plumes-geojson out/permian_20230616_swir_qc_plumes.geojson \
   --geotiff-prefix out/permian_20230616_swir_qc
 
 # Add --spectf-strict if you want strict clear-sky-only masking (SpecTf > 0.51 hard-masked, 0 cloud spikes)
