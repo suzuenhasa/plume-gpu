@@ -1,0 +1,27 @@
+# Binaries & build outputs
+bin/
+*.o
+*.so
+
+# Large downloaded data, LUT caches & binary retrieval outputs
+data/
+cache/
+out/
+*.plumeout
+*.s2out
+*.s2stack
+*.sfcx.bin
+*.nc
+*.tif
+*.bin
+
+# Keep rendered validation figures in assets/
+!assets/
+!assets/*.png
+
+# Python / OS / credentials
+__pycache__/
+*.pyc
+.DS_Store
+.earthdata_token
+.firms_key
