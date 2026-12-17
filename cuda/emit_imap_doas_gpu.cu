@@ -546,6 +546,7 @@ __global__ void k_emit_imap_doas(
     float* __restrict__ h2o_delta_out,       // [H * W] relative H2O delta
     float* __restrict__ clutter_out,         // [H * W] mineral/roof clutter magnitude
     float* __restrict__ rms_pct_out,         // [H * W] spectral fit RMS [%]
+    float* __restrict__ flare_idx_out,       // [H * W] 60m SWIR 2455/2137nm Planck thermal flare index
     int H, int W
 ) {
     int p = blockIdx.x * blockDim.x + threadIdx.x;
@@ -562,6 +563,17 @@ __global__ void k_emit_imap_doas(
     float v_ref = L[b_c4 + 2];
     uint8_t wc = surf_wc ? surf_wc[p] : 0;
     float inv_amf = 1.0f / fmaxf(1.5f, amf_map ? amf_map[p] : 2.2f);
+
+    // Native 60m SWIR Blackbody Gas-Flare Detector (Planck tail rises steeply 2137->2455 nm, unlike reflected sunlight!)
+    float flare_idx = 0.0f;
+    if (isfinite(v_ref) && v_ref > 0.02f && mu[b_c4 + 2] > 0.05f && mu[NB - 4] > 0.02f) {
+        float r2137 = v_ref / mu[b_c4 + 2];
+        float r2455 = L[NB - 4] / mu[NB - 4];
+        if (isfinite(r2455) && r2455 > 1.45f) {
+            flare_idx = fmaxf(0.0f, r2455 / fmaxf(r2137, 0.08f) - 1.0f);
+        }
+    }
+    if (flare_idx_out) flare_idx_out[p] = flare_idx;
 
     if (!isfinite(v_ref) || v_ref <= 0.06f || mu[b_c4 + 2] <= 0.06f || wc == 80 || wc == 70) {
         ch4_imap_out[p] = 0.0f; co2_imap_out[p] = 0.0f;
@@ -793,7 +805,7 @@ struct SurfaceCtxGrid {
 // Main CLI Driver
 // ============================================================================
 int main(int argc, char** argv) {
-    std::string rad_url, lut_path = "cache/emit_spec_lut.bin", surf_path, out_path = "out/emit_plumes.plumeout";
+    std::string rad_url, lut_path = "cache/emit_spec_lut.bin", surf_path, out_path = "out/emit_plumes.plumeout", plumes_json_path;
     double lat_min = -90, lat_max = 90, lon_min = -180, lon_max = 180;
     bool has_bbox = false;
     float wind_u10 = 5.0f;       // 10m wind speed [m/s] (from ERA5!)
@@ -808,6 +820,7 @@ int main(int argc, char** argv) {
         else if (a == "--lut") lut_path = next();
         else if (a == "--surface-ctx") surf_path = next();
         else if (a == "--out") out_path = next();
+        else if (a == "--plumes-json") plumes_json_path = next();
         else if (a == "--wind") wind_u10 = (float)atof(next().c_str());
         else if (a == "--wind-to-deg") wind_to_deg = (float)atof(next().c_str());
         else if (a == "--ps-hpa") ps_hpa = (float)atof(next().c_str());
@@ -947,8 +960,10 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMalloc(&d_clut,    n_px * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_rms,     n_px * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_amf,     n_px * sizeof(float)));
+    float *d_flare = nullptr;
     CUDA_CHECK(cudaMalloc(&d_wc,      n_px * sizeof(uint8_t)));
     CUDA_CHECK(cudaMalloc(&d_slope,   n_px * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_flare,   n_px * sizeof(float)));
 
     CUDA_CHECK(cudaMemcpy(d_rad,   rad_cube.data(), rad_cube.size() * sizeof(float), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_amf,   h_amf.data(),    n_px * sizeof(float), cudaMemcpyHostToDevice));
@@ -970,7 +985,7 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaEventRecord(e1));
     int blk = 128;
     int grd = (int)((n_px + blk - 1) / blk);
-    k_emit_imap_doas<<<grd, blk>>>(d_rad, d_mu, d_linv, d_c4m, d_c2m, d_wc, d_amf, d_c4i, d_c2i, d_h2o, d_clut, d_rms, H, W);
+    k_emit_imap_doas<<<grd, blk>>>(d_rad, d_mu, d_linv, d_c4m, d_c2m, d_wc, d_amf, d_c4i, d_c2i, d_h2o, d_clut, d_rms, d_flare, H, W);
     CUDA_CHECK(cudaEventRecord(e2));
     CUDA_CHECK(cudaEventSynchronize(e2));
 
@@ -979,14 +994,15 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaEventElapsedTime(&ms_imap,  e1, e2));
     float ms_tot = ms_magic + ms_imap;
 
-    std::vector<float> h_c4m(n_px), h_c2m(n_px), h_c4i(n_px), h_c2i(n_px), h_h2o(n_px), h_clut(n_px), h_rms(n_px);
-    CUDA_CHECK(cudaMemcpy(h_c4m.data(),  d_c4m,  n_px * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_c2m.data(),  d_c2m,  n_px * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_c4i.data(),  d_c4i,  n_px * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_c2i.data(),  d_c2i,  n_px * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_h2o.data(),  d_h2o,  n_px * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_clut.data(), d_clut, n_px * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_rms.data(),  d_rms,  n_px * sizeof(float), cudaMemcpyDeviceToHost));
+    std::vector<float> h_c4m(n_px), h_c2m(n_px), h_c4i(n_px), h_c2i(n_px), h_h2o(n_px), h_clut(n_px), h_rms(n_px), h_flare(n_px);
+    CUDA_CHECK(cudaMemcpy(h_c4m.data(),   d_c4m,   n_px * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_c2m.data(),   d_c2m,   n_px * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_c4i.data(),   d_c4i,   n_px * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_c2i.data(),   d_c2i,   n_px * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_h2o.data(),   d_h2o,   n_px * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_clut.data(),  d_clut,  n_px * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_rms.data(),   d_rms,   n_px * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_flare.data(), d_flare, n_px * sizeof(float), cudaMemcpyDeviceToHost));
 
     // Convert MAG1C slant -> vertical ppm*m for apples-to-apples comparison with IMAP-DOAS!
     for (size_t p = 0; p < n_px; ++p) {
@@ -1024,9 +1040,31 @@ int main(int argc, char** argv) {
     printf("[IMAP-STATS] Valid=%d | mean SWIR RMS=%.2f%% | bg_med=%+.1f ppm*m, sigma_MAD=%.1f ppm*m | plume_thr=%.0f ppm*m\n",
            rms_cnt, rms_sum / std::max(1, rms_cnt), bg_med, bg_mad, thr_ppm);
 
-    // Connected-component plume finder with ERA5 local (Ps, T) ideal-gas mass scaling & ERA5 wind-alignment scoring!
+    // Collect native 60m SWIR Blackbody hot-flare pixels (Planck 2455/2137nm thermal tail > 0.65)
+    struct SwirFlare { double lat, lon; float idx; };
+    std::vector<SwirFlare> swir_flares;
+    for (size_t p = 0; p < n_px; ++p) {
+        if (h_flare[p] > 0.65f && h_wc[p] != 80) {
+            swir_flares.push_back({ h_lat[p], h_lon[p], h_flare[p] });
+        }
+    }
+    std::sort(swir_flares.begin(), swir_flares.end(), [](const SwirFlare& a, const SwirFlare& b) { return a.idx > b.idx; });
+    if (!swir_flares.empty()) {
+        printf("[SWIR-FLARES] Detected %zu native 60m EMIT SWIR thermal blackbody hot pixels (top idx=%.2f @ %.4fN, %.4fE)\n",
+               swir_flares.size(), swir_flares[0].idx, swir_flares[0].lat, swir_flares[0].lon);
+    } else {
+        printf("[SWIR-FLARES] 0 native 60m EMIT SWIR thermal blackbody hot pixels (no bright burning flares in ROI)\n");
+    }
+
+    // Connected-component plume finder with ERA5 local (Ps, T) ideal-gas mass scaling,
+    // upwind origin estimation, ERA5 wind-alignment scoring, SWIR flare proximity & honest IME error budget!
     std::vector<uint8_t> vis(n_px, 0);
-    struct PlumeInfo { int n_px; double lat_c, lon_c, ime_kg, q_kghr, L_m, pk_imap, pk_magic, mean_co2, wind_align; };
+    struct PlumeInfo {
+        int n_px;
+        double lat_c, lon_c, lat_orig, lon_orig;
+        double ime_kg, q_kghr, q_sig_kghr, L_m, pk_imap, pk_magic, mean_co2, wind_align;
+        bool swir_flare_near;
+    };
     std::vector<PlumeInfo> plumes;
     // Exact local ideal-gas column conversion scaled by ERA5 Ps / 1013.25 * 296 / T_K!
     double pt_scale = ((double)ps_hpa / 1013.25) * (296.0 / std::max(220.0, (double)temp_k));
@@ -1070,41 +1108,97 @@ int main(int argc, char** argv) {
             }
             if (cnt >= 12 && pk_i >= 550.0) {
                 double lc = sla / sw, loc = slo / sw;
-                // Compute weighted 2D PCA principal axis in East-North meters & alignment |cos(dtheta)| with ERA5 wind!
+                double l_orig = lc, lo_orig = loc;
+                double cosl = cos(lc * M_PI / 180.0);
+                // Compute weighted 2D PCA principal axis & upwind head/origin (top-most upwind pixels along -wind!)
                 double align = 1.0;
-                if (wind_to_deg >= 0.0f && cnt >= 15) {
-                    double cosl = cos(lc * M_PI / 180.0);
+                if (wind_to_deg >= 0.0f && cnt >= 12) {
                     double sxx = 0, syy = 0, sxy = 0;
+                    std::vector<std::pair<double, int>> proj;
+                    proj.reserve(members.size());
                     for (int m_id : members) {
                         double dx_m = (h_lon[m_id] - loc) * cosl * 111320.0;
                         double dy_m = (h_lat[m_id] - lc) * 111320.0;
                         double wt = h_c4i[m_id];
                         sxx += wt * dx_m * dx_m; syy += wt * dy_m * dy_m; sxy += wt * dx_m * dy_m;
+                        // Projection along downwind vector: most negative = most UPWIND (the source stack/wellhead!)
+                        proj.push_back({ dx_m * wx_e + dy_m * wy_n, m_id });
                     }
-                    double tr = sxx + syy;
-                    double diff = sxx - syy;
-                    double rad = sqrt(diff * diff + 4.0 * sxy * sxy);
-                    double lam1 = 0.5 * (tr + rad), lam2 = std::max(1.0, 0.5 * (tr - rad));
-                    if (lam1 / lam2 > 1.8) {
-                        double ang = 0.5 * atan2(2.0 * sxy, diff); // principal axis angle from +East
-                        double px_e = cos(ang), py_n = sin(ang);
-                        align = fabs(px_e * wx_e + py_n * wy_n);
+                    std::sort(proj.begin(), proj.end());
+                    int n_head = std::max(3, std::min(12, (int)(proj.size() / 12)));
+                    double hla = 0, hlo = 0, hw = 0;
+                    for (int k = 0; k < n_head; ++k) {
+                        int m_id = proj[k].second;
+                        double wt = std::max(1.0, (double)h_c4i[m_id]);
+                        hla += h_lat[m_id] * wt; hlo += h_lon[m_id] * wt; hw += wt;
+                    }
+                    if (hw > 0) { l_orig = hla / hw; lo_orig = hlo / hw; }
+                    if (cnt >= 15) {
+                        double tr = sxx + syy;
+                        double diff = sxx - syy;
+                        double rad = sqrt(diff * diff + 4.0 * sxy * sxy);
+                        double lam1 = 0.5 * (tr + rad), lam2 = std::max(1.0, 0.5 * (tr - rad));
+                        if (lam1 / lam2 > 1.8) {
+                            double ang = 0.5 * atan2(2.0 * sxy, diff);
+                            double px_e = cos(ang), py_n = sin(ang);
+                            align = fabs(px_e * wx_e + py_n * wy_n);
+                        }
                     }
                 }
                 double L_m = sqrt((double)cnt * 60.0 * 60.0);
                 double q_kghr = (u_eff * ime / std::max(L_m, 60.0)) * 3600.0;
-                plumes.push_back({cnt, lc, loc, ime, q_kghr, L_m, pk_i, pk_m, sco2 / cnt, align});
+                // Honest Varon et al. IME error budget: wind/LES error (30%, or 45% in calm wind <2 m/s) + retrieval noise
+                double rel_wind = (wind_u10 < 2.0f) ? 0.45 : 0.30;
+                double rel_ret  = (bg_mad * sqrt((double)cnt)) / std::max(sw, 1.0);
+                double q_sig = q_kghr * sqrt(rel_wind * rel_wind + rel_ret * rel_ret);
+                // Check if any 60m SWIR blackbody flare is within 600m of upwind origin
+                bool flare_near = false;
+                for (const auto& sf : swir_flares) {
+                    double d_m = hypot((sf.lat - l_orig) * 111320.0, (sf.lon - lo_orig) * cosl * 111320.0);
+                    if (d_m < 600.0) { flare_near = true; break; }
+                }
+                plumes.push_back({cnt, lc, loc, l_orig, lo_orig, ime, q_kghr, q_sig, L_m, pk_i, pk_m, sco2 / cnt, align, flare_near});
             }
         }
     }
     std::sort(plumes.begin(), plumes.end(), [](const PlumeInfo& a, const PlumeInfo& b) { return a.ime_kg > b.ime_kg; });
-    printf("[PLUMES] Detected %zu surface-screened CH4 plumes (ERA5 U10=%.2f m/s -> U_eff=%.2f m/s, Ps=%.1f hPa, T=%.1f K, wind->%.0f deg):\n",
-           plumes.size(), wind_u10, u_eff, ps_hpa, temp_k, wind_to_deg);
+    printf("[PLUMES] Detected %zu surface-screened CH4 plumes (ERA5 U10=%.2f m/s -> U_eff=%.2f m/s, Ps=%.1f hPa, T=%.1f K, wind->%.0f deg%s):\n",
+           plumes.size(), wind_u10, u_eff, ps_hpa, temp_k, wind_to_deg, (wind_u10 < 2.0f ? " [LOW-WIND <2m/s]" : ""));
     for (size_t i = 0; i < std::min<size_t>(plumes.size(), 10); ++i) {
         const auto& pl = plumes[i];
-        printf("  #%zu: (%.4fN, %.4fE) | %4d px (%.2f km^2) | peak IMAP=%.0f vs MAG1C=%.0f ppm*m | wind_align=%.2f | IME=%.0f kg | Q=%.0f kg/hr (%.2f t/hr)\n",
-               i + 1, pl.lat_c, pl.lon_c, pl.n_px, pl.n_px * 3600.0 / 1e6,
-               pl.pk_imap, pl.pk_magic, pl.wind_align, pl.ime_kg, pl.q_kghr, pl.q_kghr / 1000.0);
+        printf("  #%zu: orig=(%.4fN, %.4fE) | %4d px (%.2f km^2) | peak IMAP=%.0f vs MAG1C=%.0f | align=%.2f | Q=%.0f +/- %.0f kg/hr (%.2f t/hr)%s\n",
+               i + 1, pl.lat_orig, pl.lon_orig, pl.n_px, pl.n_px * 3600.0 / 1e6,
+               pl.pk_imap, pl.pk_magic, pl.wind_align, pl.q_kghr, pl.q_sig_kghr, pl.q_kghr / 1000.0,
+               pl.swir_flare_near ? " [60m-SWIR-FLARE!]" : "");
+    }
+
+    if (!plumes_json_path.empty()) {
+        FILE* fj = fopen(plumes_json_path.c_str(), "w");
+        if (fj) {
+            fprintf(fj, "{\n  \"sensor\": \"EMIT_60m\",\n  \"utc\": \"%04d-%02d-%02dT%02d:%02d:%02dZ\",\n",
+                    Y, Mo, Da, hr, mn, sc);
+            fprintf(fj, "  \"era5\": {\"wind_u10_ms\": %.3f, \"u_eff_ms\": %.3f, \"wind_to_deg\": %.1f, \"ps_hpa\": %.2f, \"temp_k\": %.2f, \"low_wind\": %s},\n",
+                    wind_u10, u_eff, wind_to_deg, ps_hpa, temp_k, (wind_u10 < 2.0f ? "true" : "false"));
+            fprintf(fj, "  \"swir_flares_60m\": [");
+            for (size_t i = 0; i < std::min<size_t>(swir_flares.size(), 25); ++i) {
+                fprintf(fj, "%s{\"lat\": %.5f, \"lon\": %.5f, \"flare_idx\": %.2f}",
+                        i ? ", " : "", swir_flares[i].lat, swir_flares[i].lon, swir_flares[i].idx);
+            }
+            fprintf(fj, "],\n  \"plumes\": [\n");
+            size_t n_exp = std::min<size_t>(plumes.size(), 15);
+            for (size_t i = 0; i < n_exp; ++i) {
+                const auto& pl = plumes[i];
+                fprintf(fj, "    {\"rank\": %zu, \"lat_orig\": %.5f, \"lon_orig\": %.5f, \"lat_centroid\": %.5f, \"lon_centroid\": %.5f, "
+                            "\"n_px\": %d, \"area_km2\": %.3f, \"peak_imap_ppmm\": %.1f, \"peak_magic_ppmm\": %.1f, \"mean_co2_ppmm\": %.1f, "
+                            "\"wind_align\": %.3f, \"ime_kg\": %.1f, \"q_kghr\": %.1f, \"q_sigma_kghr\": %.1f, \"swir_flare_60m\": %s}%s\n",
+                        i + 1, pl.lat_orig, pl.lon_orig, pl.lat_c, pl.lon_c, pl.n_px, pl.n_px * 3600.0 / 1e6,
+                        pl.pk_imap, pl.pk_magic, pl.mean_co2, pl.wind_align, pl.ime_kg, pl.q_kghr, pl.q_sig_kghr,
+                        pl.swir_flare_near ? "true" : "false", (i + 1 < n_exp ? "," : ""));
+            }
+            fprintf(fj, "  ]\n}\n");
+            fclose(fj);
+            printf("[OUT] Wrote plume catalog JSON %s (%zu plumes)\n", plumes_json_path.c_str(), n_exp);
+        }
     }
 
     // 4. Write compact binary .plumeout for plotting & validation against NASA EMIT L2B!
@@ -1127,7 +1221,7 @@ int main(int argc, char** argv) {
     }
 
     cudaFree(d_rad); cudaFree(d_mu); cudaFree(d_col_cnt); cudaFree(d_w4); cudaFree(d_linv); cudaFree(d_c4m0); cudaFree(d_c4m); cudaFree(d_c2m);
-    cudaFree(d_c4i); cudaFree(d_c2i); cudaFree(d_h2o); cudaFree(d_clut); cudaFree(d_rms);
+    cudaFree(d_c4i); cudaFree(d_c2i); cudaFree(d_h2o); cudaFree(d_clut); cudaFree(d_rms); cudaFree(d_flare);
     cudaFree(d_amf); cudaFree(d_wc); cudaFree(d_slope);
     cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2);
     return 0;
