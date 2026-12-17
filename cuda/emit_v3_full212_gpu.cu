@@ -680,7 +680,9 @@ int main(int argc, char** argv) {
             h_amf_col[pc] = 1.0f / mus + 1.003f;
             float sl = 0.0f;
             if (has_surf) sctx.sample(lat_f[pf], lon_f[pf], h_wc[p], sl);
-            h_good_col[pc] = (h_wc[p] != 80 && h_wc[p] != 70 && h_wc[p] != 50 && sl <= 28.0f) ? 1u : 0u;
+            // Keep built-up/urban (wc==50) INSIDE Sigma (just like NASA emit-ghg/diffmf.py!) so Sigma^-1 learns
+            // and cancels city asphalt/concrete/roofs across town! Exclude only water(80), snow(70), steep shadows.
+            h_good_col[pc] = (h_wc[p] != 80 && h_wc[p] != 70 && sl <= 28.0f) ? 1u : 0u;
         }
     }
 
@@ -860,7 +862,7 @@ int main(int argc, char** argv) {
     for (int y = 1; y < H - 1; ++y) {
         for (int x = 1; x < W - 1; ++x) {
             size_t p0 = (size_t)y * W + x;
-            if (vis[p0] || h_rms[p0] > 10.0f || h_c4i[p0] < thr_ppm) continue;
+            if (vis[p0] || h_rms[p0] > 10.0f || h_wc[p0] == 50 || h_c4i[p0] < thr_ppm) continue;
             std::queue<int> q; std::vector<int> members;
             q.push((int)p0); vis[p0] = 1;
             int cnt = 0; double sla = 0, slo = 0, sw = 0, ime = 0, pk_i = 0, pk_m = 0, sco2 = 0;
@@ -878,7 +880,7 @@ int main(int argc, char** argv) {
                         int ny = cy + dy, nx = cx + dx;
                         if (ny < 0 || ny >= H || nx < 0 || nx >= W) continue;
                         size_t np = (size_t)ny * W + nx;
-                        if (!vis[np] && h_rms[np] < 10.0f && h_c4i[np] >= 0.7f * thr_ppm) { vis[np] = 1; q.push((int)np); }
+                        if (!vis[np] && h_rms[np] < 10.0f && h_wc[np] != 50 && h_c4i[np] >= 0.7f * thr_ppm) { vis[np] = 1; q.push((int)np); }
                     }
             }
             if (cnt >= 12 && pk_i >= 550.0) {
