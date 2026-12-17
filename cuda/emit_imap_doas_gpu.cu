@@ -698,10 +698,10 @@ __global__ void k_cluster_solve_chol(
         df64 cov = df64_mul(acc, df64(inv_n));
         float m_x = s_mu[b_c4 + r];
         if (r == col) {
-            float dfloor = fmaxf(1e-11f, 2e-4f * cov.hi + 1e-7f * m_x * m_x);
+            float dfloor = fmaxf(1e-12f, 2e-6f * cov.hi + 1e-9f * m_x * m_x);
             cov = df64_add(cov, df64(dfloor));
         } else {
-            cov = df64_mul(cov, df64(0.9998f));
+            cov = df64_mul(cov, df64(0.999998f));
         }
         s_C4[r][col] = cov;
         s_C4[col][r] = cov;
@@ -767,10 +767,10 @@ __global__ void k_cluster_solve_chol(
         df64 cov = df64_mul(acc, df64(inv_n));
         float m_x = s_mu[r];
         if (r == col) {
-            float dfloor = fmaxf(1e-11f, 2e-4f * cov.hi + 1e-7f * m_x * m_x);
+            float dfloor = fmaxf(1e-12f, 2e-6f * cov.hi + 1e-9f * m_x * m_x);
             cov = df64_add(cov, df64(dfloor));
         } else {
-            cov = df64_mul(cov, df64(0.9998f));
+            cov = df64_mul(cov, df64(0.999998f));
         }
         s_C4[r][col] = cov;
         s_C4[col][r] = cov;
