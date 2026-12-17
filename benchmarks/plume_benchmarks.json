@@ -1,0 +1,96 @@
+{
+  "project": "plume-gpu",
+  "version": "v3.1",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 2070 (8192 MiB, Turing sm_75)",
+    "driver": "616.92",
+    "cuda": "11.8.89 (nvcc -O3 -arch=sm_75 -std=c++17)"
+  },
+  "audits": {
+    "fp64_sass_ops": 0,
+    "compute_sanitizer_memcheck_errors": 0,
+    "raw_satellite_disk_gb": 0.0,
+    "geotiff_alignment_px": 0.0
+  },
+  "emit_v3_full212_benchmarks": [
+    {
+      "scene": "Permian Basin, TX (Clear)",
+      "granule": "EMIT_L1B_RAD_002_20230608T162322",
+      "reference": "EMIT_L2B_CH4ENH_003_20230608T162322",
+      "mode": "emit-v3-gpu (212x212 df64 Householder+QL + IMAP-DOAS)",
+      "valid_pixels": 2130000,
+      "gpu_time_s": 3.77,
+      "d0_pearson_r": 0.9627,
+      "d1_pearson_r": 0.9746,
+      "d2_pearson_r": 0.9649,
+      "imap_pearson_r": 0.9548,
+      "nasa_plumes_recovered": "7/7",
+      "plume_r": 0.866,
+      "pwv_cm": 2.20
+    },
+    {
+      "scene": "Turkmenistan Caspian Coast (Blind)",
+      "granule": "EMIT_L1B_RAD_002_20220815T042838",
+      "reference": "EMIT_L2B_CH4ENH_003_20220815T042838",
+      "mode": "emit-v3-gpu (coastal narrow-column pooling <350->450)",
+      "valid_pixels": 1150000,
+      "gpu_time_s": 8.26,
+      "plume_r_mean": 0.955,
+      "plume_r_max": 0.982,
+      "nasa_plumes_recovered": "17/17",
+      "southern_shore_mad_ppmm": 139.0,
+      "nasa_southern_shore_mad_ppmm": 874.0,
+      "shoreline_noise_improvement_x": 6.3,
+      "pwv_cm": 3.49
+    },
+    {
+      "scene": "Cloudy Permian Basin (59.3% Clouds) - No SpecTf",
+      "granule": "EMIT_L1B_RAD_002_20230616T211419",
+      "reference": "EMIT_L2B_CH4ENH_003_20230616T211419",
+      "mode": "emit-v3-gpu (basic visible heuristic)",
+      "valid_pixels": 1557463,
+      "masked_cloud_px": 31816,
+      "gpu_time_s": 3.796,
+      "d0_pearson_r": 0.9467,
+      "d1_pearson_r": 0.9626,
+      "d1_mad_ppmm": 351.7,
+      "nasa_d1_mad_ppmm": 373.9,
+      "cloud_spikes_gt1000": 13533,
+      "nasa_plumes_recovered": "6/6"
+    },
+    {
+      "scene": "Cloudy Permian Basin (59.3% Clouds) - SWIR-CH4 SpecTf Default",
+      "granule": "EMIT_L1B_RAD_002_20230616T211419",
+      "reference": "EMIT_L2B_CH4ENH_003_20230616T211419",
+      "mode": "emit-v3-gpu --spectf-mask (opaque+cirrus+water + SpecTf QC tags)",
+      "valid_pixels": 1500993,
+      "masked_cloud_px": 88435,
+      "gpu_time_s": 3.887,
+      "d0_pearson_r": 0.9578,
+      "d1_pearson_r": 0.9664,
+      "d1_mad_ppmm": 354.0,
+      "nasa_d1_mad_ppmm": 373.9,
+      "nasa_plumes_recovered": "6/6"
+    },
+    {
+      "scene": "Cloudy Permian Basin (59.3% Clouds) - Strict SpecTf",
+      "granule": "EMIT_L1B_RAD_002_20230616T211419",
+      "reference": "EMIT_L2B_CH4ENH_003_20230616T211419",
+      "mode": "emit-v3-gpu --spectf-mask --spectf-strict (SpecTf > 0.51 hard mask)",
+      "valid_pixels": 646324,
+      "masked_cloud_px": 943109,
+      "gpu_time_s": 3.760,
+      "d0_pearson_r": 0.7583,
+      "d1_pearson_r": 0.7883,
+      "d1_mad_ppmm": 290.0,
+      "nasa_d1_mad_ppmm": 373.9,
+      "cloud_spikes_gt1000": 0,
+      "nasa_plumes_recovered": "3/6",
+      "note": "3 NASA plumes shine through optically thin clouds (SpecTf=1.0, TradCloud=0%)"
+    }
+  ],
+  "sentinel2_20m_benchmarks": [
+    {"scene": "Permian Basin, TX (5 dates)", "pixels": 147456, "gpu_time_ms": 6.49, "mpx_per_s": 22.7, "clutter_reduction_x": 3.25, "false_blobs_before": 80, "false_blobs_after": 29},
+    {"scene": "Hazar Peninsula, Turkmenistan (6 dates)", "pixels": 147456, "gpu_time_ms": 7.86, "mpx_per_s": 18.8, "clutter_reduction_x": 2.20}
+  ]
+}

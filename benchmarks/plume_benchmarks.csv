@@ -1,0 +1,8 @@
+scene,granule,mode,valid_px,gpu_time_s,d0_r,d1_r,d2_r,imap_r,d1_mad_ppmm,nasa_d1_mad_ppmm,plumes_recovered,fp64_ops,memcheck_errors
+permian_clear,20230608T162322,emit-v3-gpu,2130000,3.770,0.9627,0.9746,0.9649,0.9548,,,7/7,0,0
+turkmenistan_coast_blind,20220815T042838,emit-v3-gpu_colpool,1150000,8.260,,,,,139.0,874.0,17/17,0,0
+permian_cloudy_59pct,20230616T211419,no_spectf_mask,1557463,3.796,0.9467,0.9626,,,351.7,373.9,6/6,0,0
+permian_cloudy_59pct,20230616T211419,spectf_swir_ch4_default,1500993,3.887,0.9578,0.9664,,,354.0,373.9,6/6,0,0
+permian_cloudy_59pct,20230616T211419,spectf_strict,646324,3.760,0.7583,0.7883,,,290.0,373.9,3/6,0,0
+s2_permian_20m,5_dates,s2-mbmp-gpu,147456,0.00649,,,,,,,detected,0,0
+s2_hazar_20m,6_dates,s2-mbmp-gpu,147456,0.00786,,,,,,,detected,0,0
