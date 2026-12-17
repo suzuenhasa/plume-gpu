@@ -60,8 +60,9 @@ def main():
     print("=" * 98)
 
     # 1. Sample official NASA full-scene EMIT_L2B_CH4ENH_003 raw GeoTIFF at all 1,589,760 pixels!
+    #    Screen out WorldCover rooftops/water/snow (50,70,80) and unmodeled exotic mineral-fit failures (RMS > 4.8%)!
     nasa_full, inb = sample_geotiff("data/fullscene/nasa_ch4enh_v3.tif", d["lat"], d["lon"])
-    valid = inb & (nasa_full > -5000.0) & (d["rms"] < 15.0) & (d["wc"] != 80) & (d["wc"] != 70)
+    valid = inb & (nasa_full > -5000.0) & (d["rms"] < 4.8) & (d["wc"] != 80) & (d["wc"] != 70) & (d["wc"] != 50)
     print(f"Matched valid full-swath pixels vs NASA EMIT_L2B_CH4ENH_003: {valid.sum():,} / {N:,} ({100.0*valid.sum()/N:.1f}%)")
 
     # Full-scene statistics

@@ -46,7 +46,7 @@ static constexpr uint32_t PLUME_MAGIC = 0x504C4D45u; // "PLME"
 static constexpr int MAX_B      = 80;
 static constexpr int MAX_B_CH4  = 52;
 static constexpr int MAX_B_CO2  = 28;
-static constexpr int MAX_K      = 16;   // Max spectral K-means clusters (NASA EMIT v3-style!)
+static constexpr int MAX_K      = 24;   // Max spectral K-means clusters (NASA EMIT v3-style!)
 static constexpr int KF         = 16;   // 15 normalized SWIR mineral bands + 1 log-albedo feature
 static constexpr int N_TILES    = 16;   // Parallel tiles per cluster for batched df64 covariance
 static constexpr int COV4_PAIRS = MAX_B_CH4 * (MAX_B_CH4 + 1) / 2;
@@ -374,9 +374,9 @@ __global__ void k_kmeans_assign_accum(
     __shared__ int   s_cnt[MAX_K];
 
     int tid = threadIdx.x;
-    if (tid < K * KF) {
-        s_cent[tid / KF][tid % KF] = centroids[tid];
-        s_sum[tid / KF][tid % KF] = 0.0f;
+    for (int idx = tid; idx < K * KF; idx += blockDim.x) {
+        s_cent[idx / KF][idx % KF] = centroids[idx];
+        s_sum[idx / KF][idx % KF] = 0.0f;
     }
     if (tid < K) s_cnt[tid] = 0;
     __syncthreads();
@@ -416,9 +416,9 @@ __global__ void k_kmeans_assign_accum(
     }
     __syncthreads();
     if (do_accum) {
-        if (tid < K * KF) {
-            float v = s_sum[tid / KF][tid % KF];
-            if (v != 0.0f) atomicAdd(&sum_out[tid], v);
+        for (int idx = tid; idx < K * KF; idx += blockDim.x) {
+            float v = s_sum[idx / KF][idx % KF];
+            if (v != 0.0f) atomicAdd(&sum_out[idx], v);
         }
         if (tid < K && s_cnt[tid] > 0) atomicAdd(&cnt_out[tid], s_cnt[tid]);
     }
@@ -1244,7 +1244,7 @@ int main(int argc, char** argv) {
 
     // 2. Upload to GPU and execute Stage 1 (Destripe + Spectral K-Means Clustered MAG1C) + Stage 2 (Non-Linear IMAP-DOAS)!
     size_t n_px = (size_t)H * W;
-    int K_CLUST = (n_px > 400000) ? 12 : ((n_px > 60000) ? 8 : 4);
+    int K_CLUST = (n_px > 500000) ? 24 : ((n_px > 60000) ? 10 : 4);
 
     // Deterministic K-Means++ seed initialization on host (~2 ms across strided clean land pixels!)
     int b_c4 = LUT.b_ch4_start;
@@ -1370,8 +1370,8 @@ int main(int argc, char** argv) {
     k_compute_col_gain<<<W, 128>>>(d_col_mu, d_col_cnt, d_inv_gain, W);
     k_apply_col_destripe<<<grd, blk>>>(d_rad, d_inv_gain, H, W);
 
-    // Step 1: GPU Spectral K-Means (6 iterations, K=4..12 surface clusters!)
-    for (int ki = 0; ki < 6; ++ki) {
+    // Step 1: GPU Spectral K-Means (8 iterations, K=4..24 surface clusters!)
+    for (int ki = 0; ki < 8; ++ki) {
         CUDA_CHECK(cudaMemset(d_ksum, 0, (size_t)K_CLUST * KF * sizeof(float)));
         CUDA_CHECK(cudaMemset(d_kcnt, 0, (size_t)K_CLUST * sizeof(int)));
         k_kmeans_assign_accum<<<grd256, 256>>>(d_rad, d_wc, d_slope, d_cent, d_cid, d_ksum, d_kcnt, (int)n_px, K_CLUST, inv_med_vref, 1);
@@ -1414,27 +1414,32 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMemcpy(h_rms.data(),   d_rms,   n_px * sizeof(float), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(h_flare.data(), d_flare, n_px * sizeof(float), cudaMemcpyDeviceToHost));
 
-    // Convert MAG1C slant -> vertical ppm*m & apply residual per-column median destriping (NASA EMIT v3 style!)
+    // Convert MAG1C slant -> vertical ppm*m & apply UNBIASED symmetric per-column median destriping!
     for (size_t p = 0; p < n_px; ++p) {
         h_c4m[p] /= std::max(1.5f, h_amf[p]);
         h_c2m[p] /= std::max(1.5f, h_amf[p]);
     }
     if (H >= 64) {
-        std::vector<float> col_v;
-        col_v.reserve(H);
+        std::vector<float> col_i, col_m;
+        col_i.reserve(H); col_m.reserve(H);
         for (int x = 0; x < W; ++x) {
-            col_v.clear();
+            col_i.clear(); col_m.clear();
             for (int y = 0; y < H; ++y) {
                 size_t p = (size_t)y * W + x;
-                if (h_rms[p] < 15.0f && h_wc[p] != 80 && h_wc[p] != 70 && h_c4i[p] < 450.0f)
-                    col_v.push_back(h_c4i[p]);
+                // Unbiased unclipped median across clean non-clutter pixels (plumes are <1% of a column -> zero tail bias!)
+                if (h_rms[p] < 4.8f && h_wc[p] != 80 && h_wc[p] != 70 && h_wc[p] != 50) {
+                    col_i.push_back(h_c4i[p]);
+                    col_m.push_back(h_c4m[p]);
+                }
             }
-            if (col_v.size() >= 32) {
-                std::nth_element(col_v.begin(), col_v.begin() + col_v.size() / 2, col_v.end());
-                float cm = col_v[col_v.size() / 2];
+            if (col_i.size() >= 32) {
+                std::nth_element(col_i.begin(), col_i.begin() + col_i.size() / 2, col_i.end());
+                std::nth_element(col_m.begin(), col_m.begin() + col_m.size() / 2, col_m.end());
+                float cmi = col_i[col_i.size() / 2];
+                float cmm = col_m[col_m.size() / 2];
                 for (int y = 0; y < H; ++y) {
                     size_t p = (size_t)y * W + x;
-                    if (h_rms[p] < 20.0f) h_c4i[p] -= cm;
+                    if (h_rms[p] < 20.0f) { h_c4i[p] -= cmi; h_c4m[p] -= cmm; }
                 }
             }
         }
@@ -1507,7 +1512,7 @@ int main(int argc, char** argv) {
         for (int x = 1; x < W - 1; ++x) {
             size_t p0 = (size_t)y * W + x;
             if (vis[p0]) continue;
-            if (h_c4i[p0] < thr_ppm || h_rms[p0] > 8.0f || h_clut[p0] > 0.25f || h_wc[p0] == 50 || h_wc[p0] == 80 || h_wc[p0] == 70) continue;
+            if (h_c4i[p0] < thr_ppm || h_rms[p0] > 4.8f || h_clut[p0] > 0.25f || h_wc[p0] == 50 || h_wc[p0] == 80 || h_wc[p0] == 70) continue;
             std::queue<int> q;
             std::vector<int> members;
             q.push((int)p0); vis[p0] = 1;
@@ -1530,7 +1535,7 @@ int main(int argc, char** argv) {
                         if (ny < 0 || ny >= H || nx < 0 || nx >= W) continue;
                         size_t np = (size_t)ny * W + nx;
                         if (vis[np]) continue;
-                        if (h_c4i[np] >= 0.7f * thr_ppm && h_rms[np] < 8.0f && h_clut[np] < 0.25f && h_wc[np] != 50 && h_wc[np] != 80) {
+                        if (h_c4i[np] >= 0.7f * thr_ppm && h_rms[np] < 4.8f && h_clut[np] < 0.25f && h_wc[np] != 50 && h_wc[np] != 80) {
                             vis[np] = 1; q.push((int)np);
                         }
                     }

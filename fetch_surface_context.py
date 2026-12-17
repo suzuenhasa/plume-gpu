@@ -193,6 +193,58 @@ def wc10_tile_url(lat_i, lon_i):
     return f"https://esa-worldcover.s3.eu-central-1.amazonaws.com/v200/2021/map/ESA_WorldCover_10m_2021_v200_{ns}{abs(la):02d}{ew}{abs(lo):03d}_Map.tif"
 
 
+def stitch_tiles(lat_min, lat_max, lon_min, lon_max, step, tile_deg, url_fn, dtype, label):
+    """
+    Stream and seamlessly mosaic all overlapping 1x1 deg (DEM) or 3x3 deg (WorldCover)
+    AWS COG tiles across any tile boundary onto one clean north-to-south regular grid.
+    """
+    la0 = int(math.floor(lat_min / tile_deg) * tile_deg)
+    la1 = int(math.floor((lat_max - 1e-7) / tile_deg) * tile_deg)
+    lo0 = int(math.floor(lon_min / tile_deg) * tile_deg)
+    lo1 = int(math.floor((lon_max - 1e-7) / tile_deg) * tile_deg)
+
+    # Probe first reachable tile to get exact native pixel spacing (dx, dy)
+    dx_nat = dy_nat = None
+    tiles_data = []
+    for la in range(la0, la1 + 1, tile_deg):
+        for lo in range(lo0, lo1 + 1, tile_deg):
+            url = url_fn(la, lo)
+            try:
+                print(f"[{label}] Streaming HTTP-Range tile {url}")
+                cog = RemoteCOG(url)
+                arr, lats_t, lons_t = cog.read_bbox(
+                    max(lat_min, la), min(lat_max, la + tile_deg),
+                    max(lon_min, lo), min(lon_max, lo + tile_deg),
+                    step=step,
+                )
+                if arr is not None and arr.size > 0:
+                    if dx_nat is None:
+                        dx_nat = cog.dx * step
+                        dy_nat = cog.dy * step
+                    tiles_data.append((arr, lats_t, lons_t))
+            except Exception as ex:
+                print(f"[{label}] Skipping tile ({la},{lo}): {ex}")
+
+    if not tiles_data:
+        raise RuntimeError(f"[{label}] No COG tiles could be streamed for bbox!")
+
+    H_out = max(2, int(round((lat_max - lat_min) / dy_nat)))
+    W_out = max(2, int(round((lon_max - lon_min) / dx_nat)))
+    lats_out = lat_max - (np.arange(H_out) + 0.5) * dy_nat  # north-to-south
+    lons_out = lon_min + (np.arange(W_out) + 0.5) * dx_nat  # west-to-east
+    mosaic = np.zeros((H_out, W_out), dtype=dtype)
+
+    for arr, lats_t, lons_t in tiles_data:
+        iy = np.round((lat_max - lats_t) / dy_nat - 0.5).astype(np.int32)
+        ix = np.round((lons_t - lon_min) / dx_nat - 0.5).astype(np.int32)
+        my = (iy >= 0) & (iy < H_out)
+        mx = (ix >= 0) & (ix < W_out)
+        if my.any() and mx.any():
+            mosaic[np.ix_(iy[my], ix[mx])] = arr[np.ix_(my, mx)]
+
+    return mosaic, lats_out, lons_out, dy_nat, dx_nat
+
+
 def main():
     ap = argparse.ArgumentParser(description="Stream Copernicus GLO-30 DEM + ESA WorldCover 10m via HTTP Range")
     ap.add_argument("--lat-min", type=float, required=True)
@@ -203,51 +255,42 @@ def main():
     ap.add_argument("--out-prefix", type=str, required=True)
     args = ap.parse_args()
 
-    # 1. Stream Copernicus GLO-30 DEM
-    lat0_i = int(math.floor(args.lat_min))
-    lon0_i = int(math.floor(args.lon_min))
-    url_dem = cop30_tile_url(lat0_i, lon0_i)
-    print(f"[COP-30] Streaming HTTP-Range tiles from {url_dem}")
-    cog_dem = RemoteCOG(url_dem)
-    dem, lats_d, lons_d = cog_dem.read_bbox(args.lat_min, args.lat_max, args.lon_min, args.lon_max, step=args.step)
-    # Flip south-to-north for DEM1 convention
+    # 1. Stream & mosaic all overlapping 1x1 deg Copernicus GLO-30 DEM tiles
+    dem, lats_d, lons_d, dlat, dlon = stitch_tiles(
+        args.lat_min, args.lat_max, args.lon_min, args.lon_max,
+        step=args.step, tile_deg=1, url_fn=cop30_tile_url, dtype=np.float32, label="COP-30"
+    )
     dem_sn = np.ascontiguousarray(dem[::-1, :])
-    dlat = float(abs(lats_d[1] - lats_d[0])) if len(lats_d) > 1 else cog_dem.dy * args.step
-    dlon = float(abs(lons_d[1] - lons_d[0])) if len(lons_d) > 1 else cog_dem.dx * args.step
     dem_path = f"{args.out_prefix}_cop30.dem1"
     with open(dem_path, "wb") as f:
         f.write(struct.pack("<4I4f", DEM1_MAGIC, 1, dem_sn.shape[0], dem_sn.shape[1],
-                            float(lats_d[-1]), dlat, float(lons_d[0]), dlon))
+                            float(lats_d[-1]), float(dlat), float(lons_d[0]), float(dlon)))
         np.clip(np.round(dem_sn), -32000, 32000).astype(np.int16).tofile(f)
     print(f"[COP-30] Saved {dem_path}: shape={dem_sn.shape} | elev=[{dem_sn.min():.1f}..{dem_sn.max():.1f}] m")
 
-    # 2. Stream ESA WorldCover 10m v200
-    url_wc = wc10_tile_url(lat0_i, lon0_i)
-    print(f"[WC-10]  Streaming HTTP-Range tiles from {url_wc}")
-    cog_wc = RemoteCOG(url_wc)
-    wc, lats_w, lons_w = cog_wc.read_bbox(args.lat_min, args.lat_max, args.lon_min, args.lon_max, step=max(1, args.step))
+    # 2. Stream & mosaic all overlapping 3x3 deg ESA WorldCover 10m v200 tiles
+    wc, lats_w, lons_w, w_dlat, w_dlon = stitch_tiles(
+        args.lat_min, args.lat_max, args.lon_min, args.lon_max,
+        step=max(1, args.step), tile_deg=3, url_fn=wc10_tile_url, dtype=np.uint8, label="WC-10"
+    )
     wc_sn = np.ascontiguousarray(wc[::-1, :])
-    w_dlat = float(abs(lats_w[1] - lats_w[0])) if len(lats_w) > 1 else cog_wc.dy * args.step
-    w_dlon = float(abs(lons_w[1] - lons_w[0])) if len(lons_w) > 1 else cog_wc.dx * args.step
     wc_path = f"{args.out_prefix}_wc10.bin"
     with open(wc_path, "wb") as f:
         f.write(struct.pack("<4I4f", WC10_MAGIC, 1, wc_sn.shape[0], wc_sn.shape[1],
-                            float(lats_w[-1]), w_dlat, float(lons_w[0]), w_dlon))
+                            float(lats_w[-1]), float(w_dlat), float(lons_w[0]), float(w_dlon)))
         wc_sn.astype(np.uint8).tofile(f)
     uniq, cnt = np.unique(wc_sn, return_counts=True)
     cls_names = {10: "Tree", 20: "Shrub", 30: "Grass", 40: "Crop", 50: "Built-up/Roofs",
                  60: "Bare/Sparse", 70: "Snow/Ice", 80: "Water", 90: "Wetland", 95: "Mangrove", 100: "Moss"}
-    summary = ", ".join(f"{cls_names.get(int(u), str(u))}={100.0*c/wc_sn.size:.1f}%" for u, c in zip(uniq, cnt) if c / wc_sn.size > 0.01)
+    summary = ", ".join(f"{cls_names.get(int(u), str(u))}={100.0*c/wc_sn.size:.1f}%" for u, c in zip(uniq, cnt) if c / wc_sn.size > 0.005)
     print(f"[WC-10]  Saved {wc_path}: shape={wc_sn.shape} | {summary}")
 
     # 3. Export fused north-to-south SurfaceCtxGrid ("SFCX") with WorldCover + DEM terrain slope [deg]
-    #    resampled onto the DEM grid for direct zero-copy ingestion by emit-imap-doas-gpu & s2-mbmp-gpu!
     H_s, W_s = dem.shape
     dy_m = max(1.0, abs(dlat) * 111320.0)
     dx_m = max(1.0, abs(dlon) * 111320.0 * np.cos(np.deg2rad(0.5 * (args.lat_min + args.lat_max))))
     gy, gx = np.gradient(dem.astype(np.float32), dy_m, dx_m)
     slope_deg = np.rad2deg(np.arctan(np.hypot(gx, gy))).astype(np.float32)
-    # Nearest-neighbor sample WorldCover onto DEM grid (north-to-south)
     iy_w = np.clip(np.round(np.linspace(0, wc.shape[0] - 1, H_s)).astype(np.int32), 0, wc.shape[0] - 1)
     ix_w = np.clip(np.round(np.linspace(0, wc.shape[1] - 1, W_s)).astype(np.int32), 0, wc.shape[1] - 1)
     wc_on_dem = np.ascontiguousarray(wc[np.ix_(iy_w, ix_w)], dtype=np.uint8)
